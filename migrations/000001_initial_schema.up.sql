@@ -4,10 +4,14 @@ BEGIN
     -- Only attempt to create extension if user is superuser
     IF EXISTS (SELECT 1 FROM pg_user WHERE usename = current_user AND usesuper = true) THEN
         CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
+        CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
     ELSE
         -- If not superuser, verify extension exists, otherwise migration might fail later
         IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') THEN
             RAISE NOTICE 'TimescaleDB extension not found and user % does not have permissions to create it. Ensure it is installed by an admin.', current_user;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'uuid-ossp') THEN
+            RAISE NOTICE 'Extension "uuid-ossp" not found and user % does not have permissions to create it.', current_user;
         END IF;
     END IF;
 END $$;

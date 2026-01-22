@@ -1,2 +1,0 @@
-# vihi-chat-service
-

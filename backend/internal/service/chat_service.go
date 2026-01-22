@@ -3,7 +3,10 @@ package service
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -39,10 +42,16 @@ func New(repo *repository.ChatRepository) *ChatService {
 	cfg := config.Load()
 
 	// MinIO client for internal operations (uses internal endpoint)
+	// Use path-style addressing for MinIO compatibility (required for local MinIO)
 	minioClient, err := minio.New(cfg.MinIOEndpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.MinIOAccessKey, cfg.MinIOSecretKey, ""),
-		Secure: false,
+		Creds:       credentials.NewStaticV4(cfg.MinIOAccessKey, cfg.MinIOSecretKey, ""),
+		Secure:      false,
+		Region:      cfg.S3.Region,
+		BucketLookup: minio.BucketLookupPath, // Force path-style for MinIO compatibility
 	})
+	if err == nil {
+		minioClient.SetAppInfo("vihi-chat-service", "1.0.0")
+	}
 	if err != nil {
 		panic(fmt.Sprintf("Failed to initialize MinIO client: %v", err))
 	}
@@ -263,12 +272,12 @@ func (s *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag str
 	
 	// Try to verify the upload exists in MinIO
 	// Check with extension first, then without
-	objInfo, err := s.minio.StatObject(ctx, "chat-media", objectKey, minio.StatObjectOptions{})
-	if err != nil {
+	objInfo, statErr := s.minio.StatObject(ctx, "chat-media", objectKey, minio.StatObjectOptions{})
+	if statErr != nil {
 		// Try without extension
-		objInfo, err = s.minio.StatObject(ctx, "chat-media", uploadID, minio.StatObjectOptions{})
-		if err != nil {
-			fmt.Printf("❌ ConfirmMediaUpload: Object not found: %v\n", err)
+		objInfo, statErr = s.minio.StatObject(ctx, "chat-media", uploadID, minio.StatObjectOptions{})
+		if statErr != nil {
+			fmt.Printf("❌ ConfirmMediaUpload: Object not found: %v\n", statErr)
 			// Object might not be uploaded yet - we'll still return the URL
 			// as the upload might be in progress or the check is too fast
 		} else {
@@ -284,11 +293,69 @@ func (s *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag str
 	mediaURL := fmt.Sprintf("http://%s/chat-media/%s", s.cfg.MinIOPublicURL, objectKey)
 	
 	// Generate thumbnail URL (for images/videos)
-	var thumbnailURL string
-	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE || msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO {
-		// For now, use the same URL as thumbnail (client can resize)
-		// In production, you'd generate actual thumbnails
+	thumbnailURL := ""
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE {
+		// Images can use themselves as previews.
 		thumbnailURL = mediaURL
+	} else if msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO && statErr == nil && objInfo.Size > 0 {
+		// Generate a real JPEG thumbnail and store it in chat-thumbnails bucket.
+		thumbKey := uploadID + ".jpg"
+
+		tmpVideo, verr := os.CreateTemp("", "vihi-chat-video-*"+ext)
+		if verr != nil {
+			fmt.Printf("⚠️ ConfirmMediaUpload: could not create temp video file: %v\n", verr)
+		} else {
+			tmpVideoPath := tmpVideo.Name()
+			// Download object to temp file for ffmpeg seeking.
+			obj, gerr := s.minio.GetObject(ctx, "chat-media", objectKey, minio.GetObjectOptions{})
+			if gerr != nil {
+				fmt.Printf("⚠️ ConfirmMediaUpload: could not fetch object for thumbnail: %v\n", gerr)
+			} else {
+				_, _ = io.Copy(tmpVideo, obj)
+				_ = obj.Close()
+			}
+			_ = tmpVideo.Close()
+
+			tmpThumb, terr := os.CreateTemp("", "vihi-chat-thumb-*.jpg")
+			if terr != nil {
+				fmt.Printf("⚠️ ConfirmMediaUpload: could not create temp thumbnail file: %v\n", terr)
+			} else {
+				tmpThumbPath := tmpThumb.Name()
+				_ = tmpThumb.Close()
+
+				thumbCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				genErr := generateVideoThumbnailFFmpegSvc(thumbCtx, tmpVideoPath, tmpThumbPath)
+				cancel()
+				if genErr != nil {
+					fmt.Printf("⚠️ ConfirmMediaUpload: ffmpeg thumbnail generation failed: %v\n", genErr)
+				} else {
+					f, oerr := os.Open(tmpThumbPath)
+					if oerr != nil {
+						fmt.Printf("⚠️ ConfirmMediaUpload: could not open generated thumbnail: %v\n", oerr)
+					} else {
+						defer f.Close()
+						fi, ferr := f.Stat()
+						if ferr != nil {
+							fmt.Printf("⚠️ ConfirmMediaUpload: could not stat generated thumbnail: %v\n", ferr)
+						} else {
+							_, perr := s.minio.PutObject(ctx, "chat-thumbnails", thumbKey, f, fi.Size(), minio.PutObjectOptions{
+								ContentType: "image/jpeg",
+							})
+							if perr != nil {
+								fmt.Printf("⚠️ ConfirmMediaUpload: failed to upload thumbnail: %v\n", perr)
+							} else {
+								thumbnailURL = fmt.Sprintf("http://%s/chat-thumbnails/%s", s.cfg.MinIOPublicURL, thumbKey)
+								fmt.Printf("🖼️ ConfirmMediaUpload: thumbnail created: %s\n", thumbnailURL)
+							}
+						}
+					}
+				}
+
+				_ = os.Remove(tmpThumbPath)
+			}
+
+			_ = os.Remove(tmpVideoPath)
+		}
 	}
 	
 	// Clean up session
@@ -306,8 +373,38 @@ func (s *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag str
 			"upload_id":    uploadID,
 			"filename":     filename,
 			"content_type": contentType,
+			"thumbnail_url": thumbnailURL,
 		},
 	}, nil
+}
+
+func generateVideoThumbnailFFmpegSvc(ctx context.Context, inputPath, outputPath string) error {
+	// Try grabbing a frame around 1s; fall back to 0s for very short clips.
+	try := func(seek string) error {
+		cmd := exec.CommandContext(
+			ctx,
+			"ffmpeg",
+			"-y",
+			"-hide_banner",
+			"-loglevel", "error",
+			"-ss", seek,
+			"-i", inputPath,
+			"-frames:v", "1",
+			"-vf", "scale='min(480,iw)':-2",
+			"-q:v", "4",
+			outputPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("ffmpeg failed: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	if err := try("00:00:01.000"); err != nil {
+		return try("00:00:00.000")
+	}
+	return nil
 }
 
 func (s *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[string]int32, error) {

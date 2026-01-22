@@ -6,6 +6,7 @@ This guide will help you set up and run the chat application with real users on 
 
 - Docker and Docker Compose installed
 - Go 1.21+ installed
+- FFmpeg installed and available on PATH (required for video thumbnail generation)
 - Flutter SDK installed
 - Android Studio with Android emulators set up
 - Two Android emulators running

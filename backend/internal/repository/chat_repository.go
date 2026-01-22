@@ -317,20 +317,67 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 		mediaThumbnailURL = msg.MediaThumbnailUrl
 	}
 
+	// Handle video_share_id
+	var videoShareID interface{}
+	if msg.VideoShareId != "" {
+		videoShareID = msg.VideoShareId
+	}
+
+	// Handle reply_to_id
+	var replyToID interface{}
+	if msg.ReplyToId != "" {
+		replyToID = msg.ReplyToId
+	}
+
+	// Handle location_data (JSONB)
+	var locationData interface{}
+	if msg.Location != nil {
+		locationJSON := map[string]interface{}{
+			"latitude":  msg.Location.Latitude,
+			"longitude":  msg.Location.Longitude,
+			"place_name": msg.Location.PlaceName,
+			"address":    msg.Location.Address,
+			"map_url":   msg.Location.MapUrl,
+		}
+		locationBytes, err := json.Marshal(locationJSON)
+		if err == nil {
+			locationData = locationBytes // Use []byte for JSONB
+		}
+	}
+
+	// Handle document_data (JSONB)
+	var documentData interface{}
+	if msg.Document != nil {
+		documentJSON := map[string]interface{}{
+			"filename":      msg.Document.Filename,
+			"mime_type":     msg.Document.MimeType,
+			"file_size":     msg.Document.FileSize,
+			"thumbnail_url": msg.Document.ThumbnailUrl,
+			"page_count":    msg.Document.PageCount,
+		}
+		documentBytes, err := json.Marshal(documentJSON)
+		if err == nil {
+			documentData = documentBytes // Use []byte for JSONB
+		}
+	}
+
 	_, err := r.db.Exec(ctx, `
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type, 
-            media_url, media_thumbnail_url, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            media_url, media_thumbnail_url, video_share_id, reply_to_id,
+            location_data, document_data, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
-		msg.MessageType.String(), mediaURL, mediaThumbnailURL, createdAt, updatedAt)
+		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID, replyToID,
+		locationData, documentData, createdAt, updatedAt)
 	return err
 }
 
 func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-               m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at,
+               m.media_url, m.media_thumbnail_url, m.video_share_id, m.reply_to_id,
+               m.location_data, m.document_data, m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by,
                u.username as sender_username
         FROM messages m
@@ -338,7 +385,8 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
         LEFT JOIN users u ON m.sender_id = u.id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at, u.username
+                 m.media_url, m.media_thumbnail_url, m.video_share_id, m.reply_to_id,
+                 m.location_data, m.document_data, m.created_at, m.updated_at, u.username
         ORDER BY m.created_at ASC
         LIMIT $2 OFFSET $3
     `
@@ -358,10 +406,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl sql.NullString
 		var content sql.NullString
+		var videoShareID sql.NullString
+		var replyToID sql.NullString
+		var locationDataBytes, documentDataBytes []byte
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &createdAt, &updatedAt, &readBy, &senderUsername)
+			&mediaThumbnailUrl, &videoShareID, &replyToID,
+			&locationDataBytes, &documentDataBytes, &createdAt, &updatedAt,
+			&readBy, &senderUsername)
 		if err != nil {
 			return nil, err
 		}
@@ -377,6 +430,62 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		}
 		if mediaThumbnailUrl.Valid {
 			msg.MediaThumbnailUrl = mediaThumbnailUrl.String
+		}
+
+		// Handle video_share_id
+		if videoShareID.Valid {
+			msg.VideoShareId = videoShareID.String
+		}
+
+		// Handle reply_to_id
+		if replyToID.Valid {
+			msg.ReplyToId = replyToID.String
+		}
+
+		// Handle location_data (JSONB)
+		if len(locationDataBytes) > 0 {
+			var locationData map[string]interface{}
+			if err := json.Unmarshal(locationDataBytes, &locationData); err == nil {
+				msg.Location = &chatv1.LocationData{}
+				if lat, ok := locationData["latitude"].(float64); ok {
+					msg.Location.Latitude = lat
+				}
+				if lon, ok := locationData["longitude"].(float64); ok {
+					msg.Location.Longitude = lon
+				}
+				if placeName, ok := locationData["place_name"].(string); ok {
+					msg.Location.PlaceName = placeName
+				}
+				if address, ok := locationData["address"].(string); ok {
+					msg.Location.Address = address
+				}
+				if mapUrl, ok := locationData["map_url"].(string); ok {
+					msg.Location.MapUrl = mapUrl
+				}
+			}
+		}
+
+		// Handle document_data (JSONB)
+		if len(documentDataBytes) > 0 {
+			var documentData map[string]interface{}
+			if err := json.Unmarshal(documentDataBytes, &documentData); err == nil {
+				msg.Document = &chatv1.DocumentData{}
+				if filename, ok := documentData["filename"].(string); ok {
+					msg.Document.Filename = filename
+				}
+				if mimeType, ok := documentData["mime_type"].(string); ok {
+					msg.Document.MimeType = mimeType
+				}
+				if fileSize, ok := documentData["file_size"].(float64); ok {
+					msg.Document.FileSize = int64(fileSize)
+				}
+				if thumbnailUrl, ok := documentData["thumbnail_url"].(string); ok {
+					msg.Document.ThumbnailUrl = thumbnailUrl
+				}
+				if pageCount, ok := documentData["page_count"].(float64); ok {
+					msg.Document.PageCount = int32(pageCount)
+				}
+			}
 		}
 
 		// Convert string message type to enum

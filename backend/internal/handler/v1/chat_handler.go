@@ -119,11 +119,15 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		MediaUrl:          req.Msg.GetMediaUrl(),
 		MediaThumbnailUrl: req.Msg.GetMediaThumbnailUrl(),
 		MediaMetadata:     req.Msg.GetMediaMetadata(),
+		Location:          req.Msg.GetLocation(),
+		Document:          req.Msg.GetDocument(),
+		VideoShareId:      req.Msg.GetVideoShareId(),
+		ReplyToId:         req.Msg.GetReplyToId(),
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
 
-	// Log media message details
+	// Log message details
 	if msg.MediaUrl != "" {
 		log.Info().
 			Str("message_id", msg.Id).
@@ -131,6 +135,27 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 			Str("thumbnail_url", msg.MediaThumbnailUrl).
 			Str("message_type", msgType.String()).
 			Msg("📤 Sending media message")
+	}
+	if msg.Location != nil {
+		log.Info().
+			Str("message_id", msg.Id).
+			Float64("latitude", msg.Location.Latitude).
+			Float64("longitude", msg.Location.Longitude).
+			Str("place_name", msg.Location.PlaceName).
+			Msg("📍 Sending location message")
+	}
+	if msg.Document != nil {
+		log.Info().
+			Str("message_id", msg.Id).
+			Str("filename", msg.Document.Filename).
+			Str("mime_type", msg.Document.MimeType).
+			Msg("📄 Sending document message")
+	}
+	if msg.VideoShareId != "" {
+		log.Info().
+			Str("message_id", msg.Id).
+			Str("video_share_id", msg.VideoShareId).
+			Msg("🎬 Sending video share message")
 	}
 
 	if err := h.repo.CreateMessage(ctx, msg); err != nil {

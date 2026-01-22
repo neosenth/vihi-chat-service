@@ -56,6 +56,8 @@ func main() {
 	mux.HandleFunc("/api/media/upload", handler.DirectMediaUploadHandler(cfg))
 	// Stream media via backend (Range support for video)
 	mux.HandleFunc("/api/media/", handler.MediaProxyHandler(cfg))
+	// Stream thumbnails via backend
+	mux.HandleFunc("/api/thumbnails/", handler.ThumbnailProxyHandler(cfg))
 
 	log.Info().Msgf("🚀 Server starting on http://localhost:%s", cfg.Port)
 	// Enable h2c (HTTP/2 cleartext) so ConnectRPC bidi streaming works from Flutter.

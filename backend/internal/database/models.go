@@ -34,3 +34,28 @@ type UserLastSeen struct {
 	LastSeen time.Time `db:"last_seen"`
 	IsOnline bool      `db:"is_online"`
 }
+
+type Location struct {
+	ID        string    `db:"id"`
+	Name      string    `db:"name"`
+	Country   string    `db:"country"`
+	State     string    `db:"state"`
+	City      string    `db:"city"`
+	Latitude  *float64  `db:"latitude"`  // Using pointer for nullable
+	Longitude *float64  `db:"longitude"` // Using pointer for nullable
+	Timezone  string    `db:"timezone"`
+	CreatedAt time.Time `db:"created_at"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+type User struct {
+	ID         string     `db:"id"`
+	Username   string     `db:"username"`
+	AvatarURL  string     `db:"avatar_url"`
+	IsOnline   bool       `db:"is_online"`
+	LastSeenAt *time.Time `db:"last_seen_at"`
+	LocationID *string    `db:"location_id"`                 // Reference to locations table
+	Location   *Location  `db:"-" json:"location,omitempty"` // Joined location data
+	CreatedAt  time.Time  `db:"created_at"`
+	UpdatedAt  time.Time  `db:"updated_at"`
+}

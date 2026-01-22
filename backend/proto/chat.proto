@@ -26,9 +26,6 @@ service ChatService {
   rpc InitiateMediaUpload(InitiateMediaUploadRequest) returns (InitiateMediaUploadResponse);
   rpc ConfirmMediaUpload(ConfirmMediaUploadRequest) returns (ConfirmMediaUploadResponse);
   
-  // User search
-  rpc SearchUsers(SearchUsersRequest) returns (SearchUsersResponse);
-  
   // Real-time streaming (bidirectional)
   rpc MessageStream(stream ChatEvent) returns (stream ChatEvent);
 }
@@ -289,15 +286,4 @@ message ConfirmMediaUploadResponse {
   string media_url = 1;
   string thumbnail_url = 2;  // For images/videos/documents
   map<string, string> metadata = 3;
-}
-
-// ==================== USER SEARCH ====================
-
-message SearchUsersRequest {
-  string query = 1;  // Search query (username)
-  int32 limit = 2;   // Max results (default: 20)
-}
-
-message SearchUsersResponse {
-  repeated UserSummary users = 1;
 }

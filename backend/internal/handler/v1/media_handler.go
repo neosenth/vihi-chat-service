@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -19,10 +22,16 @@ import (
 // This bypasses presigned URL signature issues with Android emulator
 func DirectMediaUploadHandler(cfg *config.Config) http.HandlerFunc {
 	// Initialize MinIO client
+	// Use path-style addressing for MinIO compatibility (required for local MinIO)
 	minioClient, err := minio.New(cfg.MinIOEndpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.MinIOAccessKey, cfg.MinIOSecretKey, ""),
-		Secure: false,
+		Creds:        credentials.NewStaticV4(cfg.MinIOAccessKey, cfg.MinIOSecretKey, ""),
+		Secure:       false,
+		Region:       cfg.S3.Region,
+		BucketLookup: minio.BucketLookupPath, // Force path-style for MinIO compatibility
 	})
+	if err == nil {
+		minioClient.SetAppInfo("vihi-chat-service", "1.0.0")
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to initialize MinIO client for direct upload")
 	}
@@ -83,18 +92,44 @@ func DirectMediaUploadHandler(cfg *config.Config) http.HandlerFunc {
 			Str("object_key", objectKey).
 			Msg("📤 Uploading to MinIO (stream)")
 
-		// Upload to MinIO
+		// Upload to MinIO (and tee to disk for video thumbnails)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 
+		isVideo := strings.HasPrefix(strings.ToLower(contentType), "video/")
+		var (
+			teeReader       io.Reader = r.Body
+			tempVideoFile   *os.File
+			tempVideoPath   string
+			shouldMakeThumb bool
+		)
+		if isVideo {
+			// Persist the uploaded bytes to a temp file so ffmpeg can seek.
+			f, ferr := os.CreateTemp("", "vihi-chat-video-*"+ext)
+			if ferr != nil {
+				log.Warn().Err(ferr).Msg("⚠️ Could not create temp file for video thumbnail; skipping thumbnail generation")
+			} else {
+				tempVideoFile = f
+				tempVideoPath = f.Name()
+				teeReader = io.TeeReader(r.Body, f)
+				shouldMakeThumb = true
+			}
+		}
+
 		_, err = minioClient.PutObject(ctx, "chat-media", objectKey,
-			r.Body,
+			teeReader,
 			size,
 			minio.PutObjectOptions{
 				ContentType: contentType,
 			})
+		if tempVideoFile != nil {
+			_ = tempVideoFile.Close()
+		}
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to upload to MinIO")
+			if tempVideoPath != "" {
+				_ = os.Remove(tempVideoPath)
+			}
 			http.Error(w, fmt.Sprintf("Failed to upload: %v", err), http.StatusInternalServerError)
 			return
 		}
@@ -114,6 +149,50 @@ func DirectMediaUploadHandler(cfg *config.Config) http.HandlerFunc {
 		thumbnailURL := ""
 		if strings.HasPrefix(contentType, "image/") {
 			thumbnailURL = mediaURL
+		}
+		if shouldMakeThumb && tempVideoPath != "" {
+			thumbKey := uploadID + ".jpg"
+			tmpThumb, terr := os.CreateTemp("", "vihi-chat-thumb-*.jpg")
+			if terr != nil {
+				log.Warn().Err(terr).Msg("⚠️ Could not create temp thumbnail file; skipping video thumbnail upload")
+			} else {
+				tmpThumbPath := tmpThumb.Name()
+				_ = tmpThumb.Close()
+
+				thumbCtx, tCancel := context.WithTimeout(ctx, 60*time.Second)
+				genErr := generateVideoThumbnailFFmpeg(thumbCtx, tempVideoPath, tmpThumbPath)
+				tCancel()
+				if genErr != nil {
+					log.Warn().Err(genErr).Msg("⚠️ ffmpeg thumbnail generation failed; continuing without thumbnail")
+				} else {
+					f, oerr := os.Open(tmpThumbPath)
+					if oerr != nil {
+						log.Warn().Err(oerr).Msg("⚠️ Could not open generated thumbnail; continuing without thumbnail")
+					} else {
+						defer f.Close()
+						fi, serr := f.Stat()
+						if serr != nil {
+							log.Warn().Err(serr).Msg("⚠️ Could not stat generated thumbnail; continuing without thumbnail")
+						} else {
+							putCtx, pCancel := context.WithTimeout(ctx, 30*time.Second)
+							_, perr := minioClient.PutObject(putCtx, "chat-thumbnails", thumbKey, f, fi.Size(), minio.PutObjectOptions{
+								ContentType: "image/jpeg",
+							})
+							pCancel()
+							if perr != nil {
+								log.Warn().Err(perr).Msg("⚠️ Failed to upload thumbnail to MinIO; continuing without thumbnail")
+							} else {
+								thumbnailURL = fmt.Sprintf("%s/api/thumbnails/%s", strings.TrimRight(mediaBase, "/"), thumbKey)
+								log.Info().Str("thumb_key", thumbKey).Msg("🖼️ Video thumbnail generated and uploaded")
+							}
+						}
+					}
+				}
+				_ = os.Remove(tmpThumbPath)
+			}
+			_ = os.Remove(tempVideoPath)
+		} else if tempVideoPath != "" {
+			_ = os.Remove(tempVideoPath)
 		}
 
 		// Return success response
@@ -147,6 +226,12 @@ func detectContentType(filename string) string {
 		return "video/mp4"
 	case strings.HasSuffix(lower, ".mov"):
 		return "video/quicktime"
+	case strings.HasSuffix(lower, ".3gp"):
+		return "video/3gpp"
+	case strings.HasSuffix(lower, ".mkv"):
+		return "video/x-matroska"
+	case strings.HasSuffix(lower, ".webm"):
+		return "video/webm"
 	case strings.HasSuffix(lower, ".pdf"):
 		return "application/pdf"
 	case strings.HasSuffix(lower, ".doc"), strings.HasSuffix(lower, ".docx"):
@@ -176,9 +261,44 @@ func getExtension(filename, contentType string) string {
 		return ".mp4"
 	case strings.HasPrefix(contentType, "video/quicktime"):
 		return ".mov"
+	case strings.HasPrefix(contentType, "video/3gpp"):
+		return ".3gp"
+	case strings.HasPrefix(contentType, "video/x-matroska"):
+		return ".mkv"
+	case strings.HasPrefix(contentType, "video/webm"):
+		return ".webm"
 	case strings.HasPrefix(contentType, "application/pdf"):
 		return ".pdf"
 	default:
 		return ""
 	}
+}
+
+func generateVideoThumbnailFFmpeg(ctx context.Context, inputPath, outputPath string) error {
+	// Try grabbing a frame around 1s; fall back to 0s for very short clips.
+	try := func(seek string) error {
+		cmd := exec.CommandContext(
+			ctx,
+			"ffmpeg",
+			"-y",
+			"-hide_banner",
+			"-loglevel", "error",
+			"-ss", seek,
+			"-i", inputPath,
+			"-frames:v", "1",
+			"-vf", "scale='min(480,iw)':-2",
+			"-q:v", "4",
+			outputPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("ffmpeg failed: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	if err := try("00:00:01.000"); err != nil {
+		return try("00:00:00.000")
+	}
+	return nil
 }

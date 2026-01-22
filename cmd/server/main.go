@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"connectrpc.com/connect"
+	"connectrpc.com/grpcreflect"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
@@ -124,11 +125,16 @@ func main() {
 	path, httpHandler := chatv1connect.NewChatServiceHandler(chatHandler, interceptors)
 	mux.Handle(path, httpHandler)
 
-	// Register gRPC reflection if enabled
-	// Note: To enable reflection, run: go get connectrpc.com/grpcreflect
-	// Then uncomment the reflection code below
+	// Register gRPC reflection
+	reflector := grpcreflect.NewStaticReflector(
+		chatv1connect.ChatServiceName,
+	)
+
+	// Enable reflection if enabled
 	if cfg.Server.EnableReflection {
-		logger.Info("gRPC reflection requested but not configured - run 'go get connectrpc.com/grpcreflect' to enable")
+		mux.Handle(grpcreflect.NewHandlerV1(reflector))
+		mux.Handle(grpcreflect.NewHandlerV1Alpha(reflector))
+		logger.Info("gRPC reflection enabled")
 	}
 
 	// Health check endpoint (for k8s probes)

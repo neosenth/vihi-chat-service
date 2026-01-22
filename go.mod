@@ -1,10 +1,10 @@
-module git.xsenth.com/neosenth/vihi-chat-service/backend
+module git.xsenth.com/neosenth/vihi-chat-service
 
-go 1.22
+go 1.25.1
 
 require (
 	// ✅ CORRECT ConnectRPC versions (as of Jan 2026)
-	connectrpc.com/connect v1.14.0
+	connectrpc.com/connect v1.19.1
 
 	// Utils
 	github.com/google/uuid v1.6.0
@@ -18,11 +18,11 @@ require (
 	github.com/rs/zerolog v1.32.0
 
 	// Protobuf
-	google.golang.org/protobuf v1.33.0 // indirect
+	google.golang.org/protobuf v1.36.11 // indirect
 )
 
 require (
-	git.xsenth.com/neosenth/vihi-gen-go v0.0.0-00010101000000-000000000000
+	git.xsenth.com/neosenth/vihi-gen-go v0.0.30
 	golang.org/x/net v0.23.0
 )
 
@@ -31,7 +31,6 @@ require (
 	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/goccy/go-json v0.10.2 // indirect
-	github.com/google/go-cmp v0.6.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20221227161230-091c0ba34f0a // indirect
 	github.com/jackc/puddle/v2 v2.2.1 // indirect
@@ -48,5 +47,4 @@ require (
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )
 
-// Use local generated code instead of fetching from remote
 replace git.xsenth.com/neosenth/vihi-gen-go => ./git.xsenth.com/neosenth/vihi-gen-go

@@ -1,9 +1,9 @@
 # Variables
-BINARY_NAME=video-service
+BINARY_NAME=chat-service
 MAIN_PATH=cmd/server/main.go
 SDK_MODULE=git.xsenth.com/neosenth/vihi-gen-go
 MIGRATIONS_PATH=migrations
-DATABASE_URL?=postgres://vihi:vihi123@localhost:5432/vihi_video?sslmode=disable
+DATABASE_URL?=postgres://vihi:vihi123@localhost:5432/vihi_chat?sslmode=disable
 
 .PHONY: all build run update-sdk tidy clean help test test-cover \
         migrate-up migrate-down migrate-status migrate-create migrate-force migrate-version \

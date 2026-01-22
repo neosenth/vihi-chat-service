@@ -6,10 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/repository"
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/service"
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/streaming"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
 
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"

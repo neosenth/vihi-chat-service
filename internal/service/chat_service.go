@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/repository"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"

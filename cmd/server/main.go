@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"os"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/config"
-	handler "git.xsenth.com/neosenth/vihi-chat-service/backend/internal/handler/v1"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	handler "git.xsenth.com/neosenth/vihi-chat-service/internal/handler/v1"
 
 	// ✅ CORRECT IMPORT PATHS (after buf generate)
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
@@ -48,9 +48,9 @@ func main() {
 	mux.Handle(path, corsMiddleware(httpHandler))
 
 	// Simple REST endpoints
-	mux.HandleFunc("/api/users/search", handler.SearchUsersHandler)
-	mux.HandleFunc("/api/users/register", handler.RegisterUserHandler)
-	mux.HandleFunc("/api/health", handler.HealthCheckHandler)
+	mux.HandleFunc("/api/users/search", chatHandler.SearchUsersHTTP)
+	mux.HandleFunc("/api/users/register", chatHandler.RegisterUserHTTP)
+	mux.HandleFunc("/api/health", chatHandler.HealthCheckHTTP)
 
 	// Direct media upload endpoint (bypasses presigned URL signature issues)
 	mux.HandleFunc("/api/media/upload", handler.DirectMediaUploadHandler(cfg))

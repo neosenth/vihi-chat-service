@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/database"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/database"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
 	"github.com/google/uuid"
@@ -70,7 +70,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
         LIMIT $2 OFFSET $3
     `
 
-	rows, err := r.db.Query(ctx, query, userID, pagination.Limit, pagination.Offset)
+	rows, err := r.db.Query(ctx, query, userID, pagination.GetLimit(), pagination.GetOffset())
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +343,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
         LIMIT $2 OFFSET $3
     `
 
-	rows, err := r.db.Query(ctx, query, convID, pagination.Limit, pagination.Offset)
+	rows, err := r.db.Query(ctx, query, convID, pagination.GetLimit(), pagination.GetOffset())
 	if err != nil {
 		return nil, err
 	}

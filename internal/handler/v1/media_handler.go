@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/backend/internal/config"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"

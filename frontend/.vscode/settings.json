@@ -1,9 +1,0 @@
-{
-  "java.configuration.updateBuildConfiguration": "disabled",
-  "java.import.gradle.enabled": false,
-  "files.exclude": {
-    "**/*.iml": true,
-    "android/.gradle": true,
-    "android/build": true
-  }
-}

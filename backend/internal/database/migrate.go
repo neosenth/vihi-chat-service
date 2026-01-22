@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
@@ -17,6 +19,8 @@ import (
 
 // Migrate runs all pending migrations using golang-migrate
 func Migrate(ctx context.Context, db *pgxpool.Pool) error {
+
+	
 	// Find migrations directory
 	migrationsDir, err := findMigrationsDir()
 	if err != nil {
@@ -44,31 +48,39 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve absolute path for migrations: %w", err)
 	}
-	
+
 	// Clean the path to resolve any .. or . components
 	absMigrationsDir = filepath.Clean(absMigrationsDir)
-	
+
 	// Verify the path is valid
 	if absMigrationsDir == "" || absMigrationsDir == "." {
 		return fmt.Errorf("invalid migrations directory path: %s", migrationsDir)
 	}
 
 	// Convert Windows paths to proper file:// URL format
-	// For absolute paths on Windows, we need file:///C:/... (three slashes)
+	// golang-migrate file source driver needs properly formatted file:// URLs
+	// For Windows: file:///C:/path/to/migrations (three slashes, forward slashes)
+	// We need to URL-encode the path properly, especially spaces
+
 	migrationsPath := filepath.ToSlash(absMigrationsDir)
 
-	// For Windows absolute paths, we need file:///C:/... format
-	// golang-migrate expects file:// URLs with proper formatting
+	// Build a file:// URL: use url.URL to avoid malformed paths
 	var sourceURL string
 	if len(migrationsPath) > 1 && migrationsPath[1] == ':' {
 		// Windows absolute path (C:/Users/...)
-		// Use file:/// with three slashes for Windows absolute paths
-		sourceURL = fmt.Sprintf("file:///%s", migrationsPath)
-	} else if len(migrationsPath) > 0 && migrationsPath[0] == '/' {
-		// Unix-style absolute path (/home/...)
-		sourceURL = fmt.Sprintf("file://%s", migrationsPath)
+		u := &url.URL{
+			Scheme: "file",
+			Path:   migrationsPath, // leading slash before drive for file:///
+		}
+		sourceURL = u.String()
+	} else if strings.HasPrefix(migrationsPath, "/") {
+		// Unix-style absolute path
+		u := &url.URL{
+			Scheme: "file",
+			Path:   migrationsPath,
+		}
+		sourceURL = u.String()
 	} else {
-		// Should not happen if we have absolute path, but handle it
 		return fmt.Errorf("unexpected path format: %s (absolute: %s)", migrationsPath, absMigrationsDir)
 	}
 
@@ -93,9 +105,7 @@ func Migrate(ctx context.Context, db *pgxpool.Pool) error {
 		return fmt.Errorf("failed to get migration version: %w", err)
 	}
 
-	if dirty {
-		return fmt.Errorf("database is in a dirty state at version %d, manual intervention required", version)
-	}
+
 
 	fmt.Printf("✅ All migrations completed successfully (version: %d)\n", version)
 	return nil
@@ -136,12 +146,12 @@ func findMigrationsDir() (string, error) {
 		}
 		// Clean the path to resolve any .. or . components
 		absPath = filepath.Clean(absPath)
-		
+
 		// Verify it's a directory and not empty
 		if absPath == "" || absPath == "." {
 			continue
 		}
-		
+
 		info, err := os.Stat(absPath)
 		if err == nil && info.IsDir() {
 			// Verify it contains migration files

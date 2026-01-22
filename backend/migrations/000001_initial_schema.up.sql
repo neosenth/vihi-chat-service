@@ -66,6 +66,32 @@ CREATE TABLE IF NOT EXISTS message_reads (
     read_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS locations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name VARCHAR(255) NOT NULL,
+    country VARCHAR(100),
+    state VARCHAR(100),
+    city VARCHAR(100),
+    latitude DECIMAL(10, 8),
+    longitude DECIMAL(11, 8),
+    timezone VARCHAR(50),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_locations_country ON locations(country);
+CREATE INDEX IF NOT EXISTS idx_locations_city ON locations(city);
+CREATE INDEX IF NOT EXISTS idx_locations_name ON locations(name);
+
+-- Add location_id to users table
+ALTER TABLE users ADD COLUMN IF NOT EXISTS location_id UUID REFERENCES locations(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS idx_users_location ON users(location_id);
+
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS document_data JSONB;
+
+CREATE INDEX IF NOT EXISTS idx_messages_document_data ON messages USING GIN (document_data);
+
 -- Create unique index (without FK constraint - TimescaleDB limitation)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_reads_unique ON message_reads(message_id, user_id);
 

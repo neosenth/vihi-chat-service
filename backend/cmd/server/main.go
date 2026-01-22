@@ -66,3 +66,4 @@ func main() {
 	h := h2c.NewHandler(corsMiddleware(mux), h2s)
 	log.Fatal().Err(http.ListenAndServe(":"+cfg.Port, h)).Msg("💥 Server failed")
 }
+

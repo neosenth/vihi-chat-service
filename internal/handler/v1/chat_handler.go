@@ -76,9 +76,10 @@ func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request
 	}
 	paginationReq := req.Msg.GetPagination()
 	paginationResp := &commonv1.PaginationResponse{
-		Limit:   paginationReq.GetLimit(),
-		Offset:  paginationReq.GetOffset(),
-		HasMore: false, // TODO: calculate based on results
+		Page:        paginationReq.GetPage(),
+		PageSize:    paginationReq.GetPageSize(),
+		HasNext:     false, // TODO: calculate based on results
+		HasPrevious: paginationReq.GetPage() > 1,
 	}
 	return connect.NewResponse(&chatv1.GetConversationsResponse{
 		Conversations: conversations,
@@ -183,9 +184,10 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	}
 	paginationReq := req.Msg.GetPagination()
 	paginationResp := &commonv1.PaginationResponse{
-		Limit:   paginationReq.GetLimit(),
-		Offset:  paginationReq.GetOffset(),
-		HasMore: false, // TODO: calculate based on results
+		Page:        paginationReq.GetPage(),
+		PageSize:    paginationReq.GetPageSize(),
+		HasNext:     false, // TODO: calculate based on results
+		HasPrevious: paginationReq.GetPage() > 1,
 	}
 	return connect.NewResponse(&chatv1.GetMessagesResponse{
 		Messages:   messages,
@@ -240,38 +242,6 @@ func (h *ChatHandler) DeleteMessage(ctx context.Context, req *connect.Request[ch
 	return connect.NewResponse(&chatv1.DeleteMessageResponse{
 		Success: true,
 	}), nil
-}
-
-func (h *ChatHandler) SearchUsers(ctx context.Context, req *connect.Request[chatv1.SearchUsersRequest]) (*connect.Response[chatv1.SearchUsersResponse], error) {
-	userID := getUserIDFromRequest(req)
-	query := req.Msg.GetQuery()
-	limit := req.Msg.GetLimit()
-	if limit == 0 {
-		limit = 20
-	}
-
-	rows, err := h.repo.SearchUsers(ctx, query, limit, userID)
-	if err != nil {
-		log.Error().Err(err).Str("query", query).Int32("limit", limit).Msg("SearchUsers failed")
-		return connect.NewResponse(&chatv1.SearchUsersResponse{Users: nil}), nil
-	}
-
-	out := make([]*chatv1.UserSummary, 0, len(rows))
-	for _, row := range rows {
-		id, _ := row["id"].(string)
-		username, _ := row["username"].(string)
-		avatarURL, _ := row["avatar_url"].(string)
-		if id == "" {
-			continue
-		}
-		out = append(out, &chatv1.UserSummary{
-			Id:        id,
-			Username:  username,
-			AvatarUrl: avatarURL,
-		})
-	}
-
-	return connect.NewResponse(&chatv1.SearchUsersResponse{Users: out}), nil
 }
 
 func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStream[chatv1.ChatEvent, chatv1.ChatEvent]) error {

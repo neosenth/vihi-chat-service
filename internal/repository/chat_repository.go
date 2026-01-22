@@ -70,7 +70,15 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
         LIMIT $2 OFFSET $3
     `
 
-	rows, err := r.db.Query(ctx, query, userID, pagination.GetLimit(), pagination.GetOffset())
+	limit := pagination.GetPageSize()
+	if limit <= 0 {
+		limit = 20 // default page size
+	}
+	offset := (pagination.GetPage() - 1) * limit
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := r.db.Query(ctx, query, userID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +351,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
         LIMIT $2 OFFSET $3
     `
 
-	rows, err := r.db.Query(ctx, query, convID, pagination.GetLimit(), pagination.GetOffset())
+	limit := pagination.GetPageSize()
+	if limit <= 0 {
+		limit = 50 // default page size for messages
+	}
+	offset := (pagination.GetPage() - 1) * limit
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := r.db.Query(ctx, query, convID, limit, offset)
 	if err != nil {
 		return nil, err
 	}

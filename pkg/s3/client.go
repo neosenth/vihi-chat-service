@@ -18,33 +18,35 @@ import (
 // ClientConfig holds the S3 client configuration
 type ClientConfig struct {
 	Endpoint        string
-	PublicURL       string // Public URL for presigned URLs (e.g., for mobile access)
 	Region          string
 	AccessKeyID     string
 	SecretAccessKey string
-	MediaBucket     string
-	ThumbnailBucket string
-	UsePathStyle    bool // For MinIO compatibility
+	MediaBucket     string // Single bucket for all chat media
+	UsePathStyle    bool   // For MinIO compatibility
 	UseSSL          bool
 	UploadExpiry    time.Duration
 }
 
 // Client wraps the S3 SDK client with chat-specific operations
 type Client struct {
-	s3Client        *s3.Client
-	presignClient   *s3.PresignClient
-	mediaBucket     string
-	thumbnailBucket string
-	publicURL       string
-	uploadExpiry    time.Duration
-	useSSL          bool
+	s3Client      *s3.Client
+	presignClient *s3.PresignClient
+	mediaBucket   string
+	endpoint      string
+	uploadExpiry  time.Duration
+	useSSL        bool
 }
 
 // NewClient creates a new S3 client
 func NewClient(cfg ClientConfig) (*Client, error) {
+	region := cfg.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+
 	// Create AWS config
 	awsCfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithRegion(cfg.Region),
+		config.WithRegion(region),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			cfg.AccessKeyID,
 			cfg.SecretAccessKey,
@@ -82,52 +84,60 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		uploadExpiry = 24 * time.Hour
 	}
 
-	publicURL := cfg.PublicURL
-	if publicURL == "" {
-		publicURL = cfg.Endpoint
-	}
-
 	return &Client{
-		s3Client:        s3Client,
-		presignClient:   presignClient,
-		mediaBucket:     cfg.MediaBucket,
-		thumbnailBucket: cfg.ThumbnailBucket,
-		publicURL:       publicURL,
-		uploadExpiry:    uploadExpiry,
-		useSSL:          cfg.UseSSL,
+		s3Client:      s3Client,
+		presignClient: presignClient,
+		mediaBucket:   cfg.MediaBucket,
+		endpoint:      cfg.Endpoint,
+		uploadExpiry:  uploadExpiry,
+		useSSL:        cfg.UseSSL,
 	}, nil
 }
 
-// EnsureBuckets creates buckets if they don't exist
-func (c *Client) EnsureBuckets(ctx context.Context) error {
-	buckets := []string{c.mediaBucket, c.thumbnailBucket}
-
-	for _, bucket := range buckets {
-		if bucket == "" {
-			continue
-		}
-		_, err := c.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
-			Bucket: aws.String(bucket),
+// EnsureBucket creates bucket if it doesn't exist
+func (c *Client) EnsureBucket(ctx context.Context) error {
+	_, err := c.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
+		Bucket: aws.String(c.mediaBucket),
+	})
+	if err != nil {
+		// Bucket doesn't exist, try to create it
+		_, err = c.s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
+			Bucket: aws.String(c.mediaBucket),
 		})
 		if err != nil {
-			// Bucket doesn't exist, try to create it
-			_, err = c.s3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-				Bucket: aws.String(bucket),
-			})
-			if err != nil {
-				return fmt.Errorf("failed to create bucket %s: %w", bucket, err)
-			}
+			return fmt.Errorf("failed to create bucket %s: %w", c.mediaBucket, err)
 		}
 	}
 	return nil
 }
 
+// MediaType defines the type of media being uploaded
+type MediaType string
+
+const (
+	MediaTypeImage    MediaType = "images"
+	MediaTypeVideo    MediaType = "videos"
+	MediaTypeDocument MediaType = "documents"
+	MediaTypeAudio    MediaType = "audio"
+)
+
+// Optimal directory structure:
+// chat-media/
+//   images/{year}/{month}/{uploadId}.{ext}
+//   videos/{year}/{month}/{uploadId}.{ext}
+//   documents/{year}/{month}/{uploadId}.{ext}
+//   audio/{year}/{month}/{uploadId}.{ext}
+//   thumbnails/{year}/{month}/{uploadId}.{ext}
+
 // GenerateMediaUploadURL generates a presigned URL for uploading media
-// Path format: chat-media/{uploadID}.{ext}
 func (c *Client) GenerateMediaUploadURL(ctx context.Context, filename, contentType string) (*PresignedUploadResult, error) {
 	uploadID := uuid.New().String()
 	ext := getExtension(filename, contentType)
-	s3Key := uploadID + ext
+	mediaType := getMediaType(contentType)
+
+	// Optimal path: {type}/{year}/{month}/{uploadId}.{ext}
+	now := time.Now()
+	s3Key := fmt.Sprintf("%s/%d/%02d/%s%s", mediaType, now.Year(), now.Month(), uploadID, ext)
 
 	result, err := c.generateSingleUpload(ctx, c.mediaBucket, s3Key, contentType)
 	if err != nil {
@@ -137,6 +147,16 @@ func (c *Client) GenerateMediaUploadURL(ctx context.Context, filename, contentTy
 	result.UploadID = uploadID
 	result.OriginalFilename = filename
 	return result, nil
+}
+
+// GenerateThumbnailKey generates an S3 key for a thumbnail based on the original media key
+func GenerateThumbnailKey(originalKey string) string {
+	// Replace the media type prefix with thumbnails/
+	parts := strings.SplitN(originalKey, "/", 2)
+	if len(parts) == 2 {
+		return "thumbnails/" + parts[1]
+	}
+	return "thumbnails/" + originalKey
 }
 
 // PresignedUploadResult contains the result of generating a presigned upload URL
@@ -235,7 +255,7 @@ func (c *Client) GetPublicURL(bucket, objectKey string) string {
 	if c.useSSL {
 		scheme = "https"
 	}
-	return fmt.Sprintf("%s://%s/%s/%s", scheme, c.publicURL, bucket, objectKey)
+	return fmt.Sprintf("%s://%s/%s/%s", scheme, c.endpoint, bucket, objectKey)
 }
 
 // GetMediaBucket returns the media bucket name
@@ -243,9 +263,18 @@ func (c *Client) GetMediaBucket() string {
 	return c.mediaBucket
 }
 
-// GetThumbnailBucket returns the thumbnail bucket name
-func (c *Client) GetThumbnailBucket() string {
-	return c.thumbnailBucket
+// getMediaType determines the media type from content type
+func getMediaType(contentType string) MediaType {
+	switch {
+	case strings.HasPrefix(contentType, "image/"):
+		return MediaTypeImage
+	case strings.HasPrefix(contentType, "video/"):
+		return MediaTypeVideo
+	case strings.HasPrefix(contentType, "audio/"):
+		return MediaTypeAudio
+	default:
+		return MediaTypeDocument
+	}
 }
 
 // getExtension derives file extension from filename or content type
@@ -267,6 +296,10 @@ func getExtension(filename, contentType string) string {
 		return ".mp4"
 	case strings.HasPrefix(contentType, "video/quicktime"):
 		return ".mov"
+	case strings.HasPrefix(contentType, "audio/mpeg"):
+		return ".mp3"
+	case strings.HasPrefix(contentType, "audio/wav"):
+		return ".wav"
 	case strings.HasPrefix(contentType, "application/pdf"):
 		return ".pdf"
 	default:

@@ -53,11 +53,11 @@ type RedisConfig struct {
 // S3Config holds S3/MinIO-related configuration
 type S3Config struct {
 	Endpoint        string
-	PublicURL       string // Public URL for presigned URLs (e.g., for mobile access)
+	Region          string
 	AccessKeyID     string
 	SecretAccessKey string
-	MediaBucket     string
-	ThumbnailBucket string
+	MediaBucket     string // Single bucket for all chat media (images, videos, documents)
+	UsePathStyle    bool
 	UseSSL          bool
 	UploadExpiry    time.Duration
 }
@@ -103,11 +103,11 @@ func Load() (*Config, error) {
 		},
 		S3: S3Config{
 			Endpoint:        getEnv("S3_ENDPOINT", "localhost:9000"),
-			PublicURL:       getEnv("S3_PUBLIC_URL", getEnv("S3_ENDPOINT", "localhost:9000")),
+			Region:          getEnv("S3_REGION", "us-east-1"),
 			AccessKeyID:     getEnv("S3_ACCESS_KEY_ID", "minioadmin"),
 			SecretAccessKey: getEnv("S3_SECRET_ACCESS_KEY", "minioadmin"),
 			MediaBucket:     getEnv("S3_MEDIA_BUCKET", "chat-media"),
-			ThumbnailBucket: getEnv("S3_THUMBNAIL_BUCKET", "chat-thumbnails"),
+			UsePathStyle:    getEnvBool("S3_USE_PATH_STYLE", true),
 			UseSSL:          getEnvBool("S3_USE_SSL", false),
 			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
 		},

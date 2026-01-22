@@ -83,11 +83,11 @@ func main() {
 	// Initialize S3 client
 	s3Client, err := s3.NewClient(s3.ClientConfig{
 		Endpoint:        cfg.S3.Endpoint,
-		PublicURL:       cfg.S3.PublicURL,
+		Region:          cfg.S3.Region,
 		AccessKeyID:     cfg.S3.AccessKeyID,
 		SecretAccessKey: cfg.S3.SecretAccessKey,
 		MediaBucket:     cfg.S3.MediaBucket,
-		ThumbnailBucket: cfg.S3.ThumbnailBucket,
+		UsePathStyle:    cfg.S3.UsePathStyle,
 		UseSSL:          cfg.S3.UseSSL,
 		UploadExpiry:    cfg.S3.UploadExpiry,
 	})
@@ -96,8 +96,8 @@ func main() {
 	}
 	logger.Info("Initialized S3 client")
 
-	// Ensure S3 buckets exist
-	if err := s3Client.EnsureBuckets(context.Background()); err != nil {
+	// Ensure S3 bucket exists
+	if err := s3Client.EnsureBucket(context.Background()); err != nil {
 		logger.Warn("Failed to ensure S3 buckets", "error", err)
 	}
 

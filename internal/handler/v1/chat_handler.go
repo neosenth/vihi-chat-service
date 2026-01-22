@@ -28,14 +28,12 @@ type ChatHandler struct {
 	cfg     *config.Config
 }
 
-func NewChatHandler(cfg *config.Config) *ChatHandler {
-	repo := repository.New(cfg)
-	service := service.New(repo)
+func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService) *ChatHandler {
 	hub := streaming.NewHub()
 
 	return &ChatHandler{
 		repo:    repo,
-		service: service,
+		service: svc,
 		hub:     hub,
 		cfg:     cfg,
 	}
@@ -97,6 +95,17 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	return connect.NewResponse(&chatv1.GetOrCreateConversationResponse{
 		Conversation: conv,
 		Created:      created,
+	}), nil
+}
+
+func (h *ChatHandler) DeleteConversation(ctx context.Context, req *connect.Request[chatv1.DeleteConversationRequest]) (*connect.Response[chatv1.DeleteConversationResponse], error) {
+	userID := getUserIDFromRequest(req)
+	err := h.repo.DeleteConversation(ctx, req.Msg.GetConversationId(), userID)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&chatv1.DeleteConversationResponse{
+		Success: true,
 	}), nil
 }
 

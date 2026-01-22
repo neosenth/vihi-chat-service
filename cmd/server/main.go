@@ -1,27 +1,192 @@
 package main
 
 import (
+	"context"
+	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"connectrpc.com/connect"
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	handler "git.xsenth.com/neosenth/vihi-chat-service/internal/handler/v1"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
+	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
 
-	// ✅ CORRECT IMPORT PATHS (after buf generate)
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
-
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
-// CORS middleware
+func main() {
+	// Initialize structured logger
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	// Load configuration
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("Failed to load configuration: %v", err)
+	}
+
+	logger.Info("Starting vihi-chat-service",
+		"port", cfg.Server.Port,
+		"host", cfg.Server.Host,
+	)
+
+	// Initialize repository (handles DB connection and migrations)
+	repo := repository.New(cfg)
+	defer repo.Close()
+	logger.Info("Connected to database")
+
+	// Initialize Redis client
+	var redisClient *redis.Client
+	if cfg.Redis.Mode == "sentinel" {
+		failoverOpts := &redis.FailoverOptions{
+			MasterName:    cfg.Redis.MasterName,
+			SentinelAddrs: cfg.Redis.SentinelAddrs,
+			Password:      cfg.Redis.Password,
+			DB:            cfg.Redis.DB,
+		}
+		if cfg.Redis.SentinelPassword != "" {
+			failoverOpts.SentinelPassword = cfg.Redis.SentinelPassword
+		}
+		redisClient = redis.NewFailoverClient(failoverOpts)
+		logger.Info("Initialized Redis client in sentinel mode",
+			"master", cfg.Redis.MasterName,
+			"sentinels", cfg.Redis.SentinelAddrs)
+	} else {
+		redisClient = redis.NewClient(&redis.Options{
+			Addr:     cfg.GetRedisAddr(),
+			Password: cfg.Redis.Password,
+			DB:       cfg.Redis.DB,
+		})
+		logger.Info("Initialized Redis client in standalone mode", "addr", cfg.GetRedisAddr())
+	}
+	defer redisClient.Close()
+
+	// Verify Redis connection
+	if err := redisClient.Ping(context.Background()).Err(); err != nil {
+		logger.Warn("Failed to connect to Redis, continuing without caching", "error", err)
+	} else {
+		logger.Info("Connected to Redis")
+	}
+
+	// Initialize S3 client
+	s3Client, err := s3.NewClient(s3.ClientConfig{
+		Endpoint:        cfg.S3.Endpoint,
+		PublicURL:       cfg.S3.PublicURL,
+		AccessKeyID:     cfg.S3.AccessKeyID,
+		SecretAccessKey: cfg.S3.SecretAccessKey,
+		MediaBucket:     cfg.S3.MediaBucket,
+		ThumbnailBucket: cfg.S3.ThumbnailBucket,
+		UseSSL:          cfg.S3.UseSSL,
+		UploadExpiry:    cfg.S3.UploadExpiry,
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize S3 client: %v", err)
+	}
+	logger.Info("Initialized S3 client")
+
+	// Ensure S3 buckets exist
+	if err := s3Client.EnsureBuckets(context.Background()); err != nil {
+		logger.Warn("Failed to ensure S3 buckets", "error", err)
+	}
+
+	// Initialize service with dependencies
+	chatService := service.New(service.ChatServiceConfig{
+		Repo:     repo,
+		S3Client: s3Client,
+		Redis:    redisClient,
+		Config:   cfg,
+	})
+
+	// Initialize handler
+	chatHandler := handler.NewChatHandler(cfg, repo, chatService)
+
+	// Create interceptors
+	interceptors := connect.WithInterceptors(
+		middleware.NewAuthInterceptor(),
+	)
+
+	// Create HTTP mux
+	mux := http.NewServeMux()
+
+	// Register chat service
+	path, httpHandler := chatv1connect.NewChatServiceHandler(chatHandler, interceptors)
+	mux.Handle(path, httpHandler)
+
+	// Register gRPC reflection if enabled
+	// Note: To enable reflection, run: go get connectrpc.com/grpcreflect
+	// Then uncomment the reflection code below
+	if cfg.Server.EnableReflection {
+		logger.Info("gRPC reflection requested but not configured - run 'go get connectrpc.com/grpcreflect' to enable")
+	}
+
+	// Health check endpoint (for k8s probes)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+
+	// Ready check endpoint (for k8s probes)
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		// Check Redis connection
+		if err := redisClient.Ping(r.Context()).Err(); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte("Redis not ready"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("Ready"))
+	})
+
+	// Create HTTP server with h2c for HTTP/2 without TLS
+	server := &http.Server{
+		Addr:    cfg.GetServerAddr(),
+		Handler: h2c.NewHandler(corsMiddleware(mux), &http2.Server{}),
+	}
+
+	// Start server in goroutine
+	go func() {
+		logger.Info("Server listening", "addr", cfg.GetServerAddr())
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Failed to start server: %v", err)
+		}
+	}()
+
+	// Wait for interrupt signal
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	logger.Info("Shutting down server...")
+
+	// Graceful shutdown
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		logger.Error("Server forced to shutdown", "error", err)
+	}
+
+	logger.Info("Server stopped")
+}
+
+// corsMiddleware adds CORS headers to responses
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-ID")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-ID, Connect-Protocol-Version")
 		w.Header().Set("Access-Control-Expose-Headers", "Content-Type")
 
 		if r.Method == "OPTIONS" {
@@ -31,36 +196,4 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
-}
-
-func main() {
-	cfg := config.Load()
-
-	// Logger
-	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
-	log.Logger = zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout}).With().Timestamp().Logger()
-
-	mux := http.NewServeMux()
-
-	// ✅ CORRECT Handler Registration
-	chatHandler := handler.NewChatHandler(cfg)
-	path, httpHandler := chatv1connect.NewChatServiceHandler(chatHandler)
-	mux.Handle(path, corsMiddleware(httpHandler))
-
-	// Simple REST endpoints
-	mux.HandleFunc("/api/users/search", chatHandler.SearchUsersHTTP)
-	mux.HandleFunc("/api/users/register", chatHandler.RegisterUserHTTP)
-	mux.HandleFunc("/api/health", chatHandler.HealthCheckHTTP)
-
-	// Direct media upload endpoint (bypasses presigned URL signature issues)
-	mux.HandleFunc("/api/media/upload", handler.DirectMediaUploadHandler(cfg))
-	// Stream media via backend (Range support for video)
-	mux.HandleFunc("/api/media/", handler.MediaProxyHandler(cfg))
-
-	log.Info().Msgf("🚀 Server starting on http://localhost:%s", cfg.Port)
-	// Enable h2c (HTTP/2 cleartext) so ConnectRPC bidi streaming works from Flutter.
-	// This allows HTTP/2 prior-knowledge clients (like connectrpc/http2.dart) on http://.
-	h2s := &http2.Server{}
-	h := h2c.NewHandler(corsMiddleware(mux), h2s)
-	log.Fatal().Err(http.ListenAndServe(":"+cfg.Port, h)).Msg("💥 Server failed")
 }

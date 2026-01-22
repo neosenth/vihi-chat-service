@@ -22,7 +22,7 @@ type ChatRepository struct {
 }
 
 func New(cfg *config.Config) *ChatRepository {
-	db, err := pgxpool.New(context.Background(), cfg.DBURL)
+	db, err := pgxpool.New(context.Background(), cfg.GetDatabaseURL())
 	if err != nil {
 		panic(fmt.Sprintf("Failed to connect to database: %v", err))
 	}
@@ -661,6 +661,59 @@ func (r *ChatRepository) GetUnreadCounts(ctx context.Context, userID string) (ma
 	}
 
 	return counts, nil
+}
+
+// DeleteConversation soft-deletes a conversation for a user by removing them from participants.
+// If no participants remain, the conversation is marked as deleted.
+func (r *ChatRepository) DeleteConversation(ctx context.Context, conversationID, userID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	// Remove user from conversation participants
+	result, err := tx.Exec(ctx, `
+		DELETE FROM conversation_participants 
+		WHERE conversation_id = $1::uuid AND user_id = $2
+	`, conversationID, userID)
+	if err != nil {
+		return err
+	}
+
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("conversation not found or user not a participant")
+	}
+
+	// Check if any participants remain
+	var remainingCount int
+	err = tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM conversation_participants 
+		WHERE conversation_id = $1::uuid
+	`, conversationID).Scan(&remainingCount)
+	if err != nil {
+		return err
+	}
+
+	// If no participants remain, soft-delete the conversation and its messages
+	if remainingCount == 0 {
+		_, err = tx.Exec(ctx, `
+			UPDATE messages SET is_deleted = true, updated_at = NOW() 
+			WHERE conversation_id = $1::uuid
+		`, conversationID)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.Exec(ctx, `
+			DELETE FROM conversations WHERE id = $1::uuid
+		`, conversationID)
+		if err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *ChatRepository) Close() {

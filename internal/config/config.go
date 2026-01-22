@@ -1,42 +1,260 @@
 package config
 
 import (
+	"fmt"
+	"log"
 	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/joho/godotenv"
 )
 
+// Config holds the application configuration
 type Config struct {
-	Port           string
-	DBURL          string
-	RedisURL       string
-	MinIOEndpoint  string // Internal endpoint for backend to connect
-	MinIOPublicURL string // Public URL for presigned URLs (for Android emulators)
-	MinIOAccessKey string
-	MinIOSecretKey string
-	PublicBaseURL  string // Public base URL for API links returned to clients (e.g. http://192.168.1.50:8080)
+	Server   ServerConfig
+	Database DatabaseConfig
+	Redis    RedisConfig
+	S3       S3Config
+	Service  ServiceConfig
 }
 
-func Load() *Config {
-	minIOEndpoint := getEnv("MINIO_ENDPOINT", "localhost:9000")
-	// MinIOPublicURL defaults to 10.0.2.2:9000 for Android emulators
-	// For iOS/web, use localhost:9000
-	// For physical devices, use your machine's IP (e.g., 192.168.1.100:9000)
-	minIOPublicURL := getEnv("MINIO_PUBLIC_URL", "10.0.2.2:9000")
+// ServerConfig holds server-related configuration
+type ServerConfig struct {
+	Port             int
+	Host             string
+	ReadTimeout      time.Duration
+	WriteTimeout     time.Duration
+	ShutdownTimeout  time.Duration
+	EnableReflection bool
+}
 
-	return &Config{
-		Port:           getEnv("PORT", "8080"),
-		DBURL:          getEnv("DATABASE_URL", "postgres://vihi:vihi123@localhost:5432/vihi_chat?sslmode=disable"),
-		RedisURL:       getEnv("REDIS_URL", "localhost:6379"),
-		MinIOEndpoint:  minIOEndpoint,
-		MinIOPublicURL: minIOPublicURL,
-		MinIOAccessKey: getEnv("MINIO_ACCESS_KEY", "minioadmin"),
-		MinIOSecretKey: getEnv("MINIO_SECRET_KEY", "minioadmin"),
-		PublicBaseURL:  getEnv("PUBLIC_BASE_URL", ""),
+// DatabaseConfig holds database-related configuration
+type DatabaseConfig struct {
+	URL             string
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+}
+
+// RedisConfig holds Redis-related configuration
+type RedisConfig struct {
+	Addr             string
+	Mode             string
+	MasterName       string
+	SentinelAddrs    []string
+	Password         string
+	SentinelPassword string
+	DB               int
+	KeyPrefix        string
+}
+
+// S3Config holds S3/MinIO-related configuration
+type S3Config struct {
+	Endpoint        string
+	PublicURL       string // Public URL for presigned URLs (e.g., for mobile access)
+	AccessKeyID     string
+	SecretAccessKey string
+	MediaBucket     string
+	ThumbnailBucket string
+	UseSSL          bool
+	UploadExpiry    time.Duration
+}
+
+// ServiceConfig holds service-specific configuration
+type ServiceConfig struct {
+	MaxMediaSize    int64
+	DefaultPageSize int
+	MaxPageSize     int
+}
+
+// Load loads configuration from environment variables
+func Load() (*Config, error) {
+	// Load .env file if it exists
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found, relying on environment variables")
 	}
+
+	cfg := &Config{
+		Server: ServerConfig{
+			Port:             getEnvInt("SERVER_PORT", 8080),
+			Host:             getEnv("SERVER_HOST", "0.0.0.0"),
+			ReadTimeout:      getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
+			WriteTimeout:     getEnvDuration("SERVER_WRITE_TIMEOUT", 30*time.Second),
+			ShutdownTimeout:  getEnvDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
+			EnableReflection: getEnvBool("SERVER_ENABLE_REFLECTION", true),
+		},
+		Database: DatabaseConfig{
+			URL:             getDatabaseURL(),
+			MaxOpenConns:    getEnvInt("DB_MAX_OPEN_CONNS", 25),
+			MaxIdleConns:    getEnvInt("DB_MAX_IDLE_CONNS", 25),
+			ConnMaxLifetime: getEnvDuration("DB_CONN_MAX_LIFETIME", 5*time.Minute),
+		},
+		Redis: RedisConfig{
+			Addr:             getEnv("REDIS_ADDR", "localhost:6379"),
+			Mode:             getEnv("REDIS_MODE", "standalone"),
+			MasterName:       getEnv("REDIS_MASTER_NAME", "mymaster"),
+			SentinelAddrs:    getEnvSlice("REDIS_SENTINEL_ADDRS", nil),
+			Password:         getEnv("REDIS_PASSWORD", ""),
+			SentinelPassword: getEnv("REDIS_SENTINEL_PASSWORD", ""),
+			DB:               getEnvInt("REDIS_DB", 0),
+			KeyPrefix:        getEnv("REDIS_KEY_PREFIX", "chat-service"),
+		},
+		S3: S3Config{
+			Endpoint:        getEnv("S3_ENDPOINT", "localhost:9000"),
+			PublicURL:       getEnv("S3_PUBLIC_URL", getEnv("S3_ENDPOINT", "localhost:9000")),
+			AccessKeyID:     getEnv("S3_ACCESS_KEY_ID", "minioadmin"),
+			SecretAccessKey: getEnv("S3_SECRET_ACCESS_KEY", "minioadmin"),
+			MediaBucket:     getEnv("S3_MEDIA_BUCKET", "chat-media"),
+			ThumbnailBucket: getEnv("S3_THUMBNAIL_BUCKET", "chat-thumbnails"),
+			UseSSL:          getEnvBool("S3_USE_SSL", false),
+			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
+		},
+		Service: ServiceConfig{
+			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
+			DefaultPageSize: getEnvInt("DEFAULT_PAGE_SIZE", 20),
+			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
+		},
+	}
+
+	// Validate required configuration
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
+	return cfg, nil
 }
+
+// validate checks that required configuration values are set
+func (c *Config) validate() error {
+	// Server Configuration
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("SERVER_PORT must be between 1-65535, got %d", c.Server.Port)
+	}
+	if c.Server.Host == "" {
+		return fmt.Errorf("SERVER_HOST is required")
+	}
+
+	// Database Configuration
+	if c.Database.URL == "" {
+		return fmt.Errorf("DATABASE_URL is required")
+	}
+	if c.Database.MaxOpenConns <= 0 {
+		return fmt.Errorf("DB_MAX_OPEN_CONNS must be positive")
+	}
+
+	// Redis Configuration
+	if c.Redis.Mode == "sentinel" && len(c.Redis.SentinelAddrs) == 0 {
+		return fmt.Errorf("REDIS_SENTINEL_ADDRS is required when REDIS_MODE=sentinel")
+	}
+	if c.Redis.Mode != "sentinel" && c.Redis.Addr == "" {
+		return fmt.Errorf("REDIS_ADDR is required")
+	}
+
+	// S3 Configuration
+	if c.S3.AccessKeyID == "" {
+		return fmt.Errorf("S3_ACCESS_KEY_ID is required")
+	}
+	if c.S3.SecretAccessKey == "" {
+		return fmt.Errorf("S3_SECRET_ACCESS_KEY is required")
+	}
+	if c.S3.MediaBucket == "" {
+		return fmt.Errorf("S3_MEDIA_BUCKET is required")
+	}
+
+	// Service Configuration
+	if c.Service.MaxMediaSize <= 0 {
+		return fmt.Errorf("MAX_MEDIA_SIZE must be positive")
+	}
+	if c.Service.DefaultPageSize <= 0 {
+		return fmt.Errorf("DEFAULT_PAGE_SIZE must be positive")
+	}
+	if c.Service.MaxPageSize < c.Service.DefaultPageSize {
+		return fmt.Errorf("MAX_PAGE_SIZE must be >= DEFAULT_PAGE_SIZE")
+	}
+
+	return nil
+}
+
+// GetServerAddr returns the server address
+func (c *Config) GetServerAddr() string {
+	return fmt.Sprintf("%s:%d", c.Server.Host, c.Server.Port)
+}
+
+// GetDatabaseURL returns the PostgreSQL connection string
+func (c *Config) GetDatabaseURL() string {
+	return c.Database.URL
+}
+
+// GetRedisAddr returns the Redis address
+func (c *Config) GetRedisAddr() string {
+	return c.Redis.Addr
+}
+
+func getDatabaseURL() string {
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		return url
+	}
+	host := getEnv("DB_HOST", "localhost")
+	port := getEnv("DB_PORT", "5432")
+	user := getEnv("DB_USER", "vihi")
+	password := getEnv("DB_PASSWORD", "vihi123")
+	name := getEnv("DB_NAME", "vihi_chat")
+	sslmode := getEnv("DB_SSLMODE", "disable")
+
+	return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s",
+		user, password, host, port, name, sslmode)
+}
+
+// Helper functions
 
 func getEnv(key, defaultValue string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
+	}
+	return defaultValue
+}
+
+func getEnvInt(key string, defaultValue int) int {
+	if value := os.Getenv(key); value != "" {
+		if intVal, err := strconv.Atoi(value); err == nil {
+			return intVal
+		}
+	}
+	return defaultValue
+}
+
+func getEnvInt64(key string, defaultValue int64) int64 {
+	if value := os.Getenv(key); value != "" {
+		if intVal, err := strconv.ParseInt(value, 10, 64); err == nil {
+			return intVal
+		}
+	}
+	return defaultValue
+}
+
+func getEnvBool(key string, defaultValue bool) bool {
+	if value := os.Getenv(key); value != "" {
+		if boolVal, err := strconv.ParseBool(value); err == nil {
+			return boolVal
+		}
+	}
+	return defaultValue
+}
+
+func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
+	if value := os.Getenv(key); value != "" {
+		if duration, err := time.ParseDuration(value); err == nil {
+			return duration
+		}
+	}
+	return defaultValue
+}
+
+func getEnvSlice(key string, defaultValue []string) []string {
+	if value := os.Getenv(key); value != "" {
+		return strings.Split(value, ",")
 	}
 	return defaultValue
 }

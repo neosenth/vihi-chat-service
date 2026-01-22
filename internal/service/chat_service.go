@@ -3,17 +3,13 @@ package service
 import (
 	"context"
 	"fmt"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
+	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
-	"github.com/google/uuid"
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -23,280 +19,107 @@ type UploadSession struct {
 	Filename    string
 	ContentType string
 	MessageType chatv1.MessageType
+	S3Key       string
 	CreatedAt   time.Time
 }
 
+// ChatService handles chat business logic
 type ChatService struct {
 	repo           *repository.ChatRepository
-	minio          *minio.Client
+	s3Client       *s3.Client
 	redis          *redis.Client
 	cfg            *config.Config
 	uploadSessions map[string]*UploadSession
 	sessionsMutex  sync.RWMutex
 }
 
-func New(repo *repository.ChatRepository) *ChatService {
-	cfg := config.Load()
+// ChatServiceConfig holds dependencies for ChatService
+type ChatServiceConfig struct {
+	Repo     *repository.ChatRepository
+	S3Client *s3.Client
+	Redis    *redis.Client
+	Config   *config.Config
+}
 
-	// MinIO client for internal operations (uses internal endpoint)
-	minioClient, err := minio.New(cfg.MinIOEndpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.MinIOAccessKey, cfg.MinIOSecretKey, ""),
-		Secure: false,
-	})
-	if err != nil {
-		panic(fmt.Sprintf("Failed to initialize MinIO client: %v", err))
-	}
-
-	// Initialize MinIO buckets with retry
-	ctx := context.Background()
-	buckets := []string{"chat-media", "chat-thumbnails"}
-	
-	for _, bucketName := range buckets {
-		// Retry bucket creation up to 3 times
-		var exists bool
-		for i := 0; i < 3; i++ {
-			exists, err = minioClient.BucketExists(ctx, bucketName)
-			if err == nil {
-				break
-			}
-			fmt.Printf("⚠️ MinIO connection attempt %d failed: %v\n", i+1, err)
-			time.Sleep(time.Second * 2)
-		}
-		
-		if err != nil {
-			fmt.Printf("❌ Warning: Could not check bucket %s existence: %v\n", bucketName, err)
-			fmt.Printf("   Make sure MinIO is running on %s\n", cfg.MinIOEndpoint)
-			continue
-		}
-		
-		if !exists {
-			err = minioClient.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{})
-			if err != nil {
-				fmt.Printf("❌ Warning: Failed to create bucket %s: %v\n", bucketName, err)
-				continue
-			}
-			fmt.Printf("✅ Created bucket: %s\n", bucketName)
-		} else {
-			fmt.Printf("✅ Bucket exists: %s\n", bucketName)
-		}
-		
-		// Set bucket policy to allow public read/write access
-		// This is critical for presigned URLs to work from Android emulator
-		policy := fmt.Sprintf(`{
-			"Version": "2012-10-17",
-			"Statement": [
-				{
-					"Effect": "Allow",
-					"Principal": {"AWS": ["*"]},
-					"Action": ["s3:GetBucketLocation", "s3:ListBucket"],
-					"Resource": ["arn:aws:s3:::%s"]
-				},
-				{
-					"Effect": "Allow",
-					"Principal": {"AWS": ["*"]},
-					"Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-					"Resource": ["arn:aws:s3:::%s/*"]
-				}
-			]
-		}`, bucketName, bucketName)
-		
-		err = minioClient.SetBucketPolicy(ctx, bucketName, policy)
-		if err != nil {
-			fmt.Printf("⚠️ Warning: Failed to set bucket policy for %s: %v\n", bucketName, err)
-			fmt.Printf("   You may need to set bucket policy manually via MinIO console\n")
-		} else {
-			fmt.Printf("✅ Set public policy for bucket: %s\n", bucketName)
-		}
-	}
-
-	// Redis client
-	redisClient := redis.NewClient(&redis.Options{
-		Addr:     cfg.RedisURL,
-		Password: "", // no password set
-		DB:       0,  // use default DB
-	})
-
-	// Test Redis connection with retry
-	for i := 0; i < 3; i++ {
-		_, err = redisClient.Ping(ctx).Result()
-		if err == nil {
-			fmt.Println("✅ Redis connected successfully")
-			break
-		}
-		fmt.Printf("⚠️ Redis connection attempt %d failed: %v\n", i+1, err)
-		time.Sleep(time.Second * 2)
-	}
-	if err != nil {
-		fmt.Printf("❌ Warning: Could not connect to Redis: %v\n", err)
-		fmt.Printf("   Some caching features may not work\n")
-	}
-
+// New creates a new ChatService with injected dependencies
+func New(deps ChatServiceConfig) *ChatService {
 	return &ChatService{
-		repo:           repo,
-		minio:          minioClient,
-		redis:          redisClient,
-		cfg:            cfg,
+		repo:           deps.Repo,
+		s3Client:       deps.S3Client,
+		redis:          deps.Redis,
+		cfg:            deps.Config,
 		uploadSessions: make(map[string]*UploadSession),
 	}
 }
 
-func (s *ChatService) InitiateMediaUpload(ctx context.Context, filename string, fileSize int64, contentType string, msgType chatv1.MessageType) (*chatv1.InitiateMediaUploadResponse, error) {
-	uploadID := uuid.New().String()
-	
-	// Determine file extension from filename or content type
-	ext := ""
-	if idx := strings.LastIndex(filename, "."); idx != -1 {
-		ext = filename[idx:]
-	} else {
-		// Derive extension from content type
-		switch {
-		case strings.HasPrefix(contentType, "image/jpeg"):
-			ext = ".jpg"
-		case strings.HasPrefix(contentType, "image/png"):
-			ext = ".png"
-		case strings.HasPrefix(contentType, "image/gif"):
-			ext = ".gif"
-		case strings.HasPrefix(contentType, "image/webp"):
-			ext = ".webp"
-		case strings.HasPrefix(contentType, "video/mp4"):
-			ext = ".mp4"
-		case strings.HasPrefix(contentType, "video/quicktime"):
-			ext = ".mov"
-		case strings.HasPrefix(contentType, "application/pdf"):
-			ext = ".pdf"
-		default:
-			ext = ""
-		}
-	}
-	
-	// Object key includes extension for proper content-type detection
-	objectKey := uploadID + ext
-
-	// Store upload session for later confirmation
-	s.sessionsMutex.Lock()
-	s.uploadSessions[uploadID] = &UploadSession{
-		UploadID:    uploadID,
-		Filename:    filename,
-		ContentType: contentType,
-		MessageType: msgType,
-		CreatedAt:   time.Now(),
-	}
-	s.sessionsMutex.Unlock()
-
-	// Generate presigned PUT URL
-	// We use the public URL for Android emulator access
-	// Since bucket has public policy, signature modification is OK
-	presignedURL, err := s.minio.PresignedPutObject(ctx, "chat-media", objectKey, time.Hour*24)
+// InitiateMediaUpload creates a presigned URL for media upload
+func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string, fileSize int64, contentType string, msgType chatv1.MessageType) (*chatv1.InitiateMediaUploadResponse, error) {
+	result, err := svc.s3Client.GenerateMediaUploadURL(ctx, filename, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate presigned URL: %w", err)
 	}
-	
-	// Replace hostname for Android emulator access
-	uploadURLStr := presignedURL.String()
-	if s.cfg.MinIOPublicURL != s.cfg.MinIOEndpoint {
-		// Parse the URL and replace the host
-		parsedURL, err := url.Parse(uploadURLStr)
-		if err == nil {
-			// Replace localhost/127.0.0.1 with public URL
-			parsedURL.Host = s.cfg.MinIOPublicURL
-			uploadURLStr = parsedURL.String()
-		}
+
+	// Store upload session for later confirmation
+	svc.sessionsMutex.Lock()
+	svc.uploadSessions[result.UploadID] = &UploadSession{
+		UploadID:    result.UploadID,
+		Filename:    filename,
+		ContentType: contentType,
+		MessageType: msgType,
+		S3Key:       result.S3Key,
+		CreatedAt:   time.Now(),
 	}
-	
-	fmt.Printf("📤 InitiateMediaUpload: uploadID=%s, objectKey=%s, contentType=%s\n", uploadID, objectKey, contentType)
-	fmt.Printf("📤 Upload URL: %s\n", uploadURLStr)
-	
+	svc.sessionsMutex.Unlock()
+
 	return &chatv1.InitiateMediaUploadResponse{
-		UploadId:  uploadID,
-		UploadUrl: uploadURLStr,
-		Headers: map[string]string{
-			"Content-Type": contentType,
-		},
-		ExpiresAt: time.Now().Add(time.Hour * 24).Unix(),
+		UploadId:  result.UploadID,
+		UploadUrl: result.UploadURL,
+		Headers:   result.Headers,
+		ExpiresAt: result.ExpiresAt.Unix(),
 	}, nil
 }
 
-func (s *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag string) (*chatv1.ConfirmMediaUploadResponse, error) {
-	fmt.Printf("📥 ConfirmMediaUpload: uploadID=%s, etag=%s\n", uploadID, etag)
-	
+// ConfirmMediaUpload validates and confirms a media upload
+func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag string) (*chatv1.ConfirmMediaUploadResponse, error) {
 	// Get upload session
-	s.sessionsMutex.RLock()
-	session, exists := s.uploadSessions[uploadID]
-	s.sessionsMutex.RUnlock()
-	
-	var contentType, filename string
+	svc.sessionsMutex.RLock()
+	session, exists := svc.uploadSessions[uploadID]
+	svc.sessionsMutex.RUnlock()
+
+	var s3Key, contentType, filename string
 	var msgType chatv1.MessageType
 	if exists {
+		s3Key = session.S3Key
 		contentType = session.ContentType
 		filename = session.Filename
 		msgType = session.MessageType
 	} else {
+		// Fallback - try to find the object
+		s3Key = uploadID
 		contentType = "application/octet-stream"
 		filename = uploadID
 		msgType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 	}
-	
-	// Determine file extension
-	ext := ""
-	if idx := strings.LastIndex(filename, "."); idx != -1 {
-		ext = filename[idx:]
-	} else {
-		switch {
-		case strings.HasPrefix(contentType, "image/jpeg"):
-			ext = ".jpg"
-		case strings.HasPrefix(contentType, "image/png"):
-			ext = ".png"
-		case strings.HasPrefix(contentType, "image/gif"):
-			ext = ".gif"
-		case strings.HasPrefix(contentType, "image/webp"):
-			ext = ".webp"
-		case strings.HasPrefix(contentType, "video/mp4"):
-			ext = ".mp4"
-		case strings.HasPrefix(contentType, "video/quicktime"):
-			ext = ".mov"
-		case strings.HasPrefix(contentType, "application/pdf"):
-			ext = ".pdf"
-		}
-	}
-	
-	objectKey := uploadID + ext
-	
-	// Try to verify the upload exists in MinIO
-	// Check with extension first, then without
-	objInfo, err := s.minio.StatObject(ctx, "chat-media", objectKey, minio.StatObjectOptions{})
+
+	// Verify object exists in S3
+	_, err := svc.s3Client.HeadObject(ctx, svc.s3Client.GetMediaBucket(), s3Key)
 	if err != nil {
-		// Try without extension
-		objInfo, err = s.minio.StatObject(ctx, "chat-media", uploadID, minio.StatObjectOptions{})
-		if err != nil {
-			fmt.Printf("❌ ConfirmMediaUpload: Object not found: %v\n", err)
-			// Object might not be uploaded yet - we'll still return the URL
-			// as the upload might be in progress or the check is too fast
-		} else {
-			objectKey = uploadID // Use the key without extension
-		}
-	}
-	
-	if objInfo.Size > 0 {
-		fmt.Printf("✅ ConfirmMediaUpload: Object found, size=%d, contentType=%s\n", objInfo.Size, objInfo.ContentType)
+		// Object might still be uploading - don't fail
 	}
 
 	// Build public URL for media access
-	mediaURL := fmt.Sprintf("http://%s/chat-media/%s", s.cfg.MinIOPublicURL, objectKey)
-	
+	mediaURL := svc.s3Client.GetPublicURL(svc.s3Client.GetMediaBucket(), s3Key)
+
 	// Generate thumbnail URL (for images/videos)
 	var thumbnailURL string
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE || msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO {
-		// For now, use the same URL as thumbnail (client can resize)
-		// In production, you'd generate actual thumbnails
 		thumbnailURL = mediaURL
 	}
-	
+
 	// Clean up session
-	s.sessionsMutex.Lock()
-	delete(s.uploadSessions, uploadID)
-	s.sessionsMutex.Unlock()
-	
-	fmt.Printf("✅ ConfirmMediaUpload: Returning mediaURL=%s\n", mediaURL)
+	svc.sessionsMutex.Lock()
+	delete(svc.uploadSessions, uploadID)
+	svc.sessionsMutex.Unlock()
 
 	return &chatv1.ConfirmMediaUploadResponse{
 		MediaUrl:     mediaURL,
@@ -310,10 +133,11 @@ func (s *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag str
 	}, nil
 }
 
-func (s *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[string]int32, error) {
+// GetUnreadCounts returns unread message counts per conversation
+func (svc *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[string]int32, error) {
 	// Try to get from Redis cache first
-	cacheKey := fmt.Sprintf("unread_counts:%s", userID)
-	cached, err := s.redis.HGetAll(ctx, cacheKey).Result()
+	cacheKey := fmt.Sprintf("%s:unread_counts:%s", svc.cfg.Redis.KeyPrefix, userID)
+	cached, err := svc.redis.HGetAll(ctx, cacheKey).Result()
 	if err == nil && len(cached) > 0 {
 		result := make(map[string]int32)
 		for convID, countStr := range cached {
@@ -325,14 +149,14 @@ func (s *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[s
 	}
 
 	// If not in cache, get from database
-	counts, err := s.repo.GetUnreadCounts(ctx, userID)
+	counts, err := svc.repo.GetUnreadCounts(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 
 	// Cache the results in Redis (expire after 5 minutes)
 	if len(counts) > 0 {
-		pipe := s.redis.Pipeline()
+		pipe := svc.redis.Pipeline()
 		for convID, count := range counts {
 			pipe.HSet(ctx, cacheKey, convID, count)
 		}
@@ -344,18 +168,18 @@ func (s *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[s
 }
 
 // SetUserOnlineStatus caches user online status in Redis
-func (s *ChatService) SetUserOnlineStatus(ctx context.Context, userID string, isOnline bool) error {
-	key := fmt.Sprintf("user:status:%s", userID)
+func (svc *ChatService) SetUserOnlineStatus(ctx context.Context, userID string, isOnline bool) error {
+	key := fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
 	if isOnline {
-		return s.redis.Set(ctx, key, "online", 5*time.Minute).Err()
+		return svc.redis.Set(ctx, key, "online", 5*time.Minute).Err()
 	}
-	return s.redis.Del(ctx, key).Err()
+	return svc.redis.Del(ctx, key).Err()
 }
 
 // GetUserOnlineStatus gets user online status from Redis cache
-func (s *ChatService) GetUserOnlineStatus(ctx context.Context, userID string) (bool, error) {
-	key := fmt.Sprintf("user:status:%s", userID)
-	val, err := s.redis.Get(ctx, key).Result()
+func (svc *ChatService) GetUserOnlineStatus(ctx context.Context, userID string) (bool, error) {
+	key := fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
+	val, err := svc.redis.Get(ctx, key).Result()
 	if err == redis.Nil {
 		return false, nil
 	}

@@ -78,7 +78,7 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		Server: ServerConfig{
-			Port:             getEnvInt("SERVER_PORT", 8080),
+			Port:             getEnvInt("SERVER_PORT", 8004),
 			Host:             getEnv("SERVER_HOST", "0.0.0.0"),
 			ReadTimeout:      getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
 			WriteTimeout:     getEnvDuration("SERVER_WRITE_TIMEOUT", 30*time.Second),

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/database"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
 	"github.com/google/uuid"
@@ -26,13 +25,6 @@ func New(cfg *config.Config) *ChatRepository {
 	if err != nil {
 		panic(fmt.Sprintf("Failed to connect to database: %v", err))
 	}
-
-	// Run migrations - CRITICAL: check for errors
-	if err := database.Migrate(context.Background(), db); err != nil {
-		panic(fmt.Sprintf("Failed to run database migrations: %v", err))
-	}
-
-	fmt.Println("✅ Database migrations completed successfully")
 
 	return &ChatRepository{db: db, cfg: cfg}
 }

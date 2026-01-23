@@ -16,78 +16,63 @@ Real-time chat service for the Vihi platform built with ConnectRPC (gRPC + HTTP/
 ```bash
 # Copy example files
 cp .env.example .env
-cp .netrc.example .netrc
 
 # Edit .env with your configuration
-# Edit .netrc with your registry credentials
+# Default Port: 8004
 
-# Run locally
+# Run locally (requires DB/Redis running)
 go run ./cmd/server
 ```
 
-## API Endpoints
+## Architecture
 
-### gRPC/Connect (Port 8080)
-- `chat.v1.ChatService/GetConversations`
-- `chat.v1.ChatService/GetOrCreateConversation`
-- `chat.v1.ChatService/DeleteConversation`
-- `chat.v1.ChatService/SendMessage`
-- `chat.v1.ChatService/GetMessages`
-- `chat.v1.ChatService/DeleteMessage`
-- `chat.v1.ChatService/MarkAsRead`
-- `chat.v1.ChatService/GetUnreadCounts`
-- `chat.v1.ChatService/InitiateMediaUpload`
-- `chat.v1.ChatService/ConfirmMediaUpload`
-- `chat.v1.ChatService/MessageStream` (bidirectional streaming)
+```text
+.
+├── cmd
+│   └── server/          # Application entry point (Reflection enabled)
+├── internal
+│   ├── config/          # Configuration loading & validation
+│   ├── handler/v1/      # ConnectRPC API handlers
+│   ├── middleware/      # Auth & Rate limiting interceptors
+│   ├── repository/      # Database access layer (PGX)
+│   └── service/         # Business logic & orchestration
+├── migrations/          # SQL Migrations (golang-migrate)
+└── pkg
+    └── s3/              # AWS SDK v2 Wrapper
+```
 
-### REST (Port 8080)
-- `GET /health` - Health check
-- `GET /ready` - Readiness check
-- `POST /api/media/upload` - Direct media upload
-- `GET /api/media/{key}` - Media proxy with Range support
-- `GET /api/users/search` - User search
+## Database & Migrations
+
+- **Extensions**: Requires `timescaledb` and `uuid-ossp`.
+- **Migration Strategy**:
+  - **Local Dev**: Run migrations as superuser (extensions created automatically).
+  - **Kubernetes**: Uses `db-init` container to install extensions + `migrate` container to run schema changes. App user does not need superuser privileges.
 
 ## Configuration
 
-See [.env.example](.env.example) for all environment variables.
+See [.env.example](.env.example). Key variables:
 
-Key configuration groups:
-- **Server**: Port, timeouts, gRPC reflection
-- **Database**: PostgreSQL connection and pooling
-- **Redis**: Standalone or Sentinel mode for caching
-- **S3**: MinIO/S3 compatible storage for media
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SERVER_PORT` | `8004` | Service port |
+| `SERVER_ENABLE_REFLECTION` | `true` | Enable gRPC reflection |
+| `DB_NAME` | `vihi_chat_db` | Postgres database name |
 
-## Architecture
+## API Endpoints (Port 8004)
 
-```
-cmd/server/          # Application entry point
-internal/
-  config/            # Configuration with validation
-  handler/v1/        # ConnectRPC handlers
-  middleware/        # Auth interceptors
-  models/            # Domain types
-  repository/        # Database operations
-  service/           # Business logic
-  streaming/         # WebSocket/streaming hub
-  database/          # Migrations
-pkg/
-  errutil/           # Standardized error handling
-  s3/                # AWS SDK v2 S3 client
-```
+### gRPC/Connect
+- `chat.v1.ChatService/GetConversations`
+- `chat.v1.ChatService/SendMessage`
+- `chat.v1.ChatService/MessageStream`
+- ...and more
 
-## Docker
-
-```bash
-# Build
-docker build -t vihi-chat-service .
-
-# Run
-docker run -p 8080:8080 --env-file .env vihi-chat-service
-```
+### HTTP
+- `GET /health` - Health check
+- `GET /ready` - Readiness check (Redis ping)
 
 ## Dependencies
 
 - Go 1.25+
-- PostgreSQL 14+
+- PostgreSQL 14+ (TimescaleDB extension required)
 - Redis 7+
-- S3-compatible storage (MinIO, AWS S3)
+- S3-compatible storage

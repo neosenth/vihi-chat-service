@@ -16,20 +16,6 @@ BEGIN
     END IF;
 END $$;
 
--- Users table
-CREATE TABLE IF NOT EXISTS users (
-    id VARCHAR(255) PRIMARY KEY,
-    username VARCHAR(255) UNIQUE NOT NULL,
-    avatar_url TEXT,
-    is_online BOOLEAN DEFAULT false,
-    last_seen_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
-CREATE INDEX IF NOT EXISTS idx_users_online ON users(is_online);
-
 -- Conversations table
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -39,6 +25,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 
 -- Conversation participants table
+-- Note: user_id references users in user-service, not a local table
 CREATE TABLE IF NOT EXISTS conversation_participants (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
@@ -49,6 +36,9 @@ CREATE TABLE IF NOT EXISTS conversation_participants (
     is_muted BOOLEAN DEFAULT false,
     UNIQUE(conversation_id, user_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants(user_id);
+CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id ON conversation_participants(conversation_id);
 
 -- Messages table (hypertable for time-series)
 CREATE TABLE IF NOT EXISTS messages (

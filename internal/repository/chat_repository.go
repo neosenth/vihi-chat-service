@@ -7,35 +7,41 @@ import (
 	"fmt"
 	"time"
 
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/client"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type ChatRepository struct {
-	db  *pgxpool.Pool
-	cfg *config.Config
+	db        *pgxpool.Pool
+	cfg       *config.Config
+	userClient *client.UserClient
 }
 
-func New(cfg *config.Config) *ChatRepository {
+func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	db, err := pgxpool.New(context.Background(), cfg.GetDatabaseURL())
 	if err != nil {
 		panic(fmt.Sprintf("Failed to connect to database: %v", err))
 	}
 
-	return &ChatRepository{db: db, cfg: cfg}
+	return &ChatRepository{
+		db:        db,
+		cfg:       cfg,
+		userClient: userClient,
+	}
 }
 
 func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, error) {
+	// Query without JOIN to users table
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at,
                json_agg(json_build_object(
-                   'user_id', COALESCE(cp.user_id, u.id),
-                   'username', COALESCE(cp.username, u.username, cp.user_id),
-                   'avatar_url', COALESCE(cp.avatar_url, u.avatar_url),
+                   'user_id', cp.user_id,
+                   'username', cp.username,
+                   'avatar_url', cp.avatar_url,
                    'last_read_at', cp.last_read_at,
                    'is_muted', cp.is_muted
                )) as participants,
@@ -52,7 +58,6 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
                ), 0) as unread_count
         FROM conversations c
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
-        LEFT JOIN users u ON cp.user_id = u.id
         LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
                          AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
         WHERE cp.user_id = $1
@@ -76,7 +81,14 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	}
 	defer rows.Close()
 
-	var conversations []*chatv1.Conversation
+	type convData struct {
+		conv            chatv1.Conversation
+		participantsJSON []byte
+	}
+
+	var convsData []convData
+	var allParticipantIDs []string // Collect all participant IDs for batch fetch
+
 	for rows.Next() {
 		var conv chatv1.Conversation
 		var participantsJSON []byte
@@ -109,50 +121,6 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 			conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_DIRECT
 		}
 
-		// Parse participants JSON
-		var participantsData []struct {
-			UserID   string `json:"user_id"`
-			Username string `json:"username"`
-		}
-		if err := json.Unmarshal(participantsJSON, &participantsData); err == nil {
-			// Filter out current user to show only the other participant
-			conv.Participants = make([]*chatv1.Participant, 0)
-			for _, p := range participantsData {
-				if p.UserID != userID {
-					// Ensure username is not empty - use user_id as fallback
-					displayUsername := p.Username
-					if displayUsername == "" {
-						displayUsername = p.UserID
-					}
-					conv.Participants = append(conv.Participants, &chatv1.Participant{
-						UserId:   p.UserID,
-						Username: displayUsername,
-					})
-				}
-			}
-		} else {
-			conv.Participants = []*chatv1.Participant{}
-		}
-
-		// If no participants found after filtering, try to get the other user from the conversation
-		// This can happen if the current user is the only participant in the JSON
-		if len(conv.Participants) == 0 {
-			// Query to find the other participant directly
-			var otherUserID, otherUsername string
-			err := r.db.QueryRow(ctx, `
-				SELECT cp.user_id, COALESCE(cp.username, u.username, cp.user_id) as username
-				FROM conversation_participants cp
-				LEFT JOIN users u ON cp.user_id = u.id
-				WHERE cp.conversation_id = $1 AND cp.user_id != $2
-				LIMIT 1
-			`, conv.Id, userID).Scan(&otherUserID, &otherUsername)
-			if err == nil && otherUserID != "" {
-				conv.Participants = append(conv.Participants, &chatv1.Participant{
-					UserId:   otherUserID,
-					Username: otherUsername,
-				})
-			}
-		}
 		conv.UnreadCount = int32(unreadCount)
 
 		// Set last message content if available
@@ -165,8 +133,80 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 			}
 		}
 
+		// Parse participants JSON and collect IDs
+		var participantsData []struct {
+			UserID   string `json:"user_id"`
+			Username string `json:"username"`
+		}
+		if err := json.Unmarshal(participantsJSON, &participantsData); err == nil {
+			for _, p := range participantsData {
+				if p.UserID != userID && p.UserID != "" {
+					allParticipantIDs = append(allParticipantIDs, p.UserID)
+				}
+			}
+		}
+
+		convsData = append(convsData, convData{
+			conv:            conv,
+			participantsJSON: participantsJSON,
+		})
+	}
+
+	// Batch fetch all participants from user-service
+	participantMap := make(map[string]*client.UserInfo)
+	if len(allParticipantIDs) > 0 {
+		// Remove duplicates
+		uniqueIDs := make(map[string]bool)
+		var uniqueParticipantIDs []string
+		for _, id := range allParticipantIDs {
+			if !uniqueIDs[id] {
+				uniqueIDs[id] = true
+				uniqueParticipantIDs = append(uniqueParticipantIDs, id)
+			}
+		}
+
+		// Fetch users in batch
+		users, _ := r.userClient.GetUsersBatch(ctx, uniqueParticipantIDs)
+		for _, user := range users {
+			participantMap[user.ID] = user
+		}
+	}
+
+	// Populate participants with user-service data
+	var conversations []*chatv1.Conversation
+	for _, cd := range convsData {
+		conv := cd.conv
+		var participantsData []struct {
+			UserID   string `json:"user_id"`
+			Username string `json:"username"`
+		}
+		if err := json.Unmarshal(cd.participantsJSON, &participantsData); err == nil {
+			conv.Participants = make([]*chatv1.Participant, 0)
+			for _, p := range participantsData {
+				if p.UserID != userID {
+					participant := &chatv1.Participant{
+						UserId: p.UserID,
+					}
+
+					// Use user-service data if available, otherwise fallback to stored username
+					if userInfo, ok := participantMap[p.UserID]; ok {
+						participant.Username = userInfo.Username
+					} else if p.Username != "" {
+						participant.Username = p.Username
+					} else {
+						participant.Username = p.UserID // Fallback
+					}
+
+					conv.Participants = append(conv.Participants, participant)
+				}
+			}
+		} else {
+			conv.Participants = []*chatv1.Participant{}
+		}
+
 		conversations = append(conversations, &conv)
 	}
+
 	return conversations, nil
 }
 
@@ -206,15 +246,20 @@ func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, ot
 		return nil, false, err
 	}
 
-	// Get usernames from users table
+	// Get usernames from user-service
 	var userUsername, otherUsername string
-	err = tx.QueryRow(ctx, "SELECT username FROM users WHERE id = $1", userID).Scan(&userUsername)
+	userInfo, err := r.userClient.GetUser(ctx, userID)
 	if err != nil {
 		userUsername = userID // Fallback to user ID if not found
+	} else {
+		userUsername = userInfo.Username
 	}
-	err = tx.QueryRow(ctx, "SELECT username FROM users WHERE id = $1", otherUserID).Scan(&otherUsername)
+	
+	otherUserInfo, err := r.userClient.GetUser(ctx, otherUserID)
 	if err != nil {
 		otherUsername = otherUserID // Fallback to user ID if not found
+	} else {
+		otherUsername = otherUserInfo.Username
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -242,12 +287,11 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	err := r.db.QueryRow(ctx, `
         SELECT c.id, c.type, c.created_at, c.updated_at,
                COALESCE(json_agg(json_build_object(
-                   'user_id', COALESCE(cp.user_id, u.id),
-                   'username', COALESCE(cp.username, u.username, cp.user_id)
+                   'user_id', cp.user_id,
+                   'username', cp.username
                )) FILTER (WHERE cp.user_id IS NOT NULL), '[]'::json) as participants
         FROM conversations c
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
-        LEFT JOIN users u ON cp.user_id = u.id
         WHERE c.id = $1
         GROUP BY c.id, c.type, c.created_at, c.updated_at
     `, convID).Scan(&conv.Id, &typeStr, &createdAt, &updatedAt, &participantsJSON)
@@ -270,30 +314,48 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 		conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_DIRECT
 	}
 
-	// Parse participants JSON and filter out current user
+	// Parse participants JSON and collect IDs
 	var participantsData []struct {
 		UserID   string `json:"user_id"`
 		Username string `json:"username"`
 	}
+	var participantIDs []string
 	if err := json.Unmarshal(participantsJSON, &participantsData); err == nil {
-		conv.Participants = make([]*chatv1.Participant, 0, len(participantsData))
 		for _, p := range participantsData {
-			// Filter out current user - only show the other participant
-			if p.UserID != currentUserID {
-				conv.Participants = append(conv.Participants, &chatv1.Participant{
-					UserId:   p.UserID,
-					Username: p.Username,
-				})
+			if p.UserID != "" && p.UserID != currentUserID {
+				participantIDs = append(participantIDs, p.UserID)
 			}
 		}
-	} else {
-		conv.Participants = []*chatv1.Participant{}
 	}
 
-	// Ensure at least one participant is returned (fallback to other user ID if needed)
-	if len(conv.Participants) == 0 {
-		// This shouldn't happen, but add a fallback
-		conv.Participants = []*chatv1.Participant{}
+	// Fetch user info from user-service
+	participantMap := make(map[string]*client.UserInfo)
+	if len(participantIDs) > 0 {
+		users, _ := r.userClient.GetUsersBatch(ctx, participantIDs)
+		for _, user := range users {
+			participantMap[user.ID] = user
+		}
+	}
+
+	// Build participants list
+	conv.Participants = make([]*chatv1.Participant, 0)
+	for _, p := range participantsData {
+		if p.UserID != currentUserID {
+			participant := &chatv1.Participant{
+				UserId: p.UserID,
+			}
+
+			// Use user-service data if available, otherwise fallback to stored username
+			if userInfo, ok := participantMap[p.UserID]; ok {
+				participant.Username = userInfo.Username
+			} else if p.Username != "" {
+				participant.Username = p.Username
+			} else {
+				participant.Username = p.UserID // Fallback
+			}
+
+			conv.Participants = append(conv.Participants, participant)
+		}
 	}
 
 	return &conv, nil
@@ -331,14 +393,12 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at,
-               COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by,
-               u.username as sender_username
+               COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
         LEFT JOIN message_reads mr ON m.id = mr.message_id
-        LEFT JOIN users u ON m.sender_id = u.id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at, u.username
+                 m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at
         ORDER BY m.created_at ASC
         LIMIT $2 OFFSET $3
     `
@@ -358,10 +418,11 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 	defer rows.Close()
 
 	var messages []*chatv1.Message
+	var senderIDs []string // Collect sender IDs for batch fetch
+
 	for rows.Next() {
 		var msg chatv1.Message
 		var readBy []string
-		var senderUsername sql.NullString
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl sql.NullString
@@ -369,9 +430,14 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &createdAt, &updatedAt, &readBy, &senderUsername)
+			&mediaThumbnailUrl, &createdAt, &updatedAt, &readBy)
 		if err != nil {
 			return nil, err
+		}
+
+		// Collect sender ID
+		if msg.SenderId != "" {
+			senderIDs = append(senderIDs, msg.SenderId)
 		}
 
 		// Handle nullable content
@@ -410,16 +476,45 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		msg.UpdatedAt = updatedAt.UnixMilli()
 
 		msg.ReadBy = readBy
-		username := msg.SenderId
-		if senderUsername.Valid {
-			username = senderUsername.String
-		}
-		msg.Sender = &chatv1.UserSummary{
-			Id:       msg.SenderId,
-			Username: username,
-		}
 		messages = append(messages, &msg)
 	}
+
+	// Batch fetch sender info from user-service
+	senderMap := make(map[string]*client.UserInfo)
+	if len(senderIDs) > 0 {
+		// Remove duplicates
+		uniqueIDs := make(map[string]bool)
+		var uniqueSenderIDs []string
+		for _, id := range senderIDs {
+			if !uniqueIDs[id] {
+				uniqueIDs[id] = true
+				uniqueSenderIDs = append(uniqueSenderIDs, id)
+			}
+		}
+
+		// Fetch users in batch
+		users, _ := r.userClient.GetUsersBatch(ctx, uniqueSenderIDs)
+		for _, user := range users {
+			senderMap[user.ID] = user
+		}
+	}
+
+	// Populate sender info
+	for _, msg := range messages {
+		if userInfo, ok := senderMap[msg.SenderId]; ok {
+			msg.Sender = &chatv1.UserSummary{
+				Id:       msg.SenderId,
+				Username: userInfo.Username,
+			}
+		} else {
+			// Fallback to sender ID if user not found
+			msg.Sender = &chatv1.UserSummary{
+				Id:       msg.SenderId,
+				Username: msg.SenderId,
+			}
+		}
+	}
+
 	return messages, nil
 }
 
@@ -494,144 +589,78 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 	return count, err
 }
 
-func (r *ChatRepository) CreateOrUpdateUser(ctx context.Context, userID, username string) error {
-	_, err := r.db.Exec(ctx, `
-        INSERT INTO users (id, username, is_online, last_seen_at, updated_at)
-        VALUES ($1, $2, true, NOW(), NOW())
-        ON CONFLICT (id) 
-        DO UPDATE SET 
-            username = EXCLUDED.username,
-            is_online = true,
-            last_seen_at = NOW(),
-            updated_at = NOW()
-    `, userID, username)
-	return err
-}
-
-func (r *ChatRepository) UpdateUserOnlineStatus(ctx context.Context, userID string, isOnline bool) error {
-	_, err := r.db.Exec(ctx, `
-        UPDATE users 
-        SET is_online = $1, last_seen_at = NOW(), updated_at = NOW()
-        WHERE id = $2
-    `, isOnline, userID)
-	return err
-}
+// CreateOrUpdateUser removed - users are managed by user-service
+// UpdateUserOnlineStatus removed - online status is managed in Redis via ChatService
 
 func (r *ChatRepository) SearchUsers(ctx context.Context, query string, limit int32, excludeUserID string) ([]map[string]interface{}, error) {
-	var rows pgx.Rows
-	var err error
-
-	if query != "" {
-		rows, err = r.db.Query(ctx, `
-            SELECT id, username, avatar_url, is_online, last_seen_at
-            FROM users
-            WHERE id != $1 AND LOWER(username) LIKE LOWER($2)
-            ORDER BY is_online DESC, username ASC
-            LIMIT $3
-        `, excludeUserID, "%"+query+"%", limit)
-	} else {
-		rows, err = r.db.Query(ctx, `
-            SELECT id, username, avatar_url, is_online, last_seen_at
-            FROM users
-            WHERE id != $1
-            ORDER BY is_online DESC, username ASC
-            LIMIT $2
-        `, excludeUserID, limit)
-	}
-
+	// Use user-service to search users
+	users, _, err := r.userClient.SearchUsers(ctx, query, int(limit), 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to search users: %w", err)
 	}
-	defer rows.Close()
 
-	var users []map[string]interface{}
-	for rows.Next() {
-		var id, username string
-		var avatarURL sql.NullString
-		var isOnline bool
-		var lastSeenAt sql.NullTime
-
-		err := rows.Scan(&id, &username, &avatarURL, &isOnline, &lastSeenAt)
-		if err != nil {
-			return nil, err
+	result := make([]map[string]interface{}, 0)
+	for _, user := range users {
+		// Skip excluded user
+		if user.ID == excludeUserID {
+			continue
 		}
 
-		user := map[string]interface{}{
-			"id":        id,
-			"username":  username,
-			"is_online": isOnline,
+		userMap := map[string]interface{}{
+			"id":       user.ID,
+			"username": user.Username,
 		}
 
-		if avatarURL.Valid {
-			user["avatar_url"] = avatarURL.String
+		if user.AvatarURL != "" {
+			userMap["avatar_url"] = user.AvatarURL
 		} else {
-			user["avatar_url"] = nil
+			userMap["avatar_url"] = nil
 		}
 
-		users = append(users, user)
+		// Note: is_online is managed separately in Redis, not from user-service
+		// If needed, can be fetched from ChatService.GetUserOnlineStatus()
+
+		result = append(result, userMap)
 	}
 
-	return users, nil
+	return result, nil
 }
 
 func (r *ChatRepository) GetUserByID(ctx context.Context, userID string) (*map[string]interface{}, error) {
-	var id, username string
-	var avatarURL sql.NullString
-	var isOnline bool
-	var lastSeenAt sql.NullTime
-
-	err := r.db.QueryRow(ctx, `
-        SELECT id, username, avatar_url, is_online, last_seen_at
-        FROM users
-        WHERE id = $1
-    `, userID).Scan(&id, &username, &avatarURL, &isOnline, &lastSeenAt)
-
+	// Use user-service to get user
+	userInfo, err := r.userClient.GetUser(ctx, userID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
 
 	user := map[string]interface{}{
-		"id":        id,
-		"username":  username,
-		"is_online": isOnline,
+		"id":       userInfo.ID,
+		"username": userInfo.Username,
 	}
 
-	if avatarURL.Valid {
-		user["avatar_url"] = avatarURL.String
+	if userInfo.AvatarURL != "" {
+		user["avatar_url"] = userInfo.AvatarURL
 	} else {
 		user["avatar_url"] = nil
 	}
 
-	if lastSeenAt.Valid {
-		user["last_seen_at"] = lastSeenAt.Time.Unix()
-	}
+	// Note: is_online is managed separately in Redis, not from user-service
+	// If needed, can be fetched from ChatService.GetUserOnlineStatus()
 
 	return &user, nil
 }
 
 // GetUserIDByUsername returns the canonical user ID for a username.
 func (r *ChatRepository) GetUserIDByUsername(ctx context.Context, username string) (string, error) {
-	var id string
-	err := r.db.QueryRow(ctx, `
-        SELECT id
-        FROM users
-        WHERE username = $1
-        LIMIT 1
-    `, username).Scan(&id)
+	// Use user-service to get user by username
+	userInfo, err := r.userClient.GetUserByUsername(ctx, username)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to get user by username: %w", err)
 	}
-	return id, nil
+	return userInfo.ID, nil
 }
 
-func (r *ChatRepository) SetUserOffline(ctx context.Context, userID string) error {
-	_, err := r.db.Exec(ctx, `
-        UPDATE users 
-        SET is_online = false, last_seen_at = NOW(), updated_at = NOW()
-        WHERE id = $1
-    `, userID)
-	return err
-}
+// SetUserOffline removed - online status is managed in Redis via ChatService
 
 func (r *ChatRepository) DeleteMessage(ctx context.Context, msgID, userID string) error {
 	_, err := r.db.Exec(ctx, `

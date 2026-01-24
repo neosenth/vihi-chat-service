@@ -15,6 +15,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/client"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	handler "git.xsenth.com/neosenth/vihi-chat-service/internal/handler/v1"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
@@ -43,8 +44,16 @@ func main() {
 		"host", cfg.Server.Host,
 	)
 
+	// Initialize user service client
+	userClient := client.NewUserClient(client.UserClientConfig{
+		BaseURL:     cfg.UserService.URL,
+		Timeout:     cfg.UserService.Timeout,
+		ServiceName: cfg.Service.ServiceName,
+	})
+	logger.Info("Initialized user service client", "url", cfg.UserService.URL)
+
 	// Initialize repository (handles DB connection and migrations)
-	repo := repository.New(cfg)
+	repo := repository.New(cfg, userClient)
 	defer repo.Close()
 	logger.Info("Connected to database")
 
@@ -115,7 +124,7 @@ func main() {
 
 	// Create interceptors
 	interceptors := connect.WithInterceptors(
-		middleware.NewAuthInterceptor(),
+		middleware.NewAuthInterceptor(cfg),
 	)
 
 	// Create HTTP mux

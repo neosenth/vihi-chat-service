@@ -13,11 +13,12 @@ import (
 
 // Config holds the application configuration
 type Config struct {
-	Server   ServerConfig
-	Database DatabaseConfig
-	Redis    RedisConfig
-	S3       S3Config
-	Service  ServiceConfig
+	Server      ServerConfig
+	Database    DatabaseConfig
+	Redis       RedisConfig
+	S3          S3Config
+	Service     ServiceConfig
+	UserService UserServiceConfig
 }
 
 // ServerConfig holds server-related configuration
@@ -67,6 +68,14 @@ type ServiceConfig struct {
 	MaxMediaSize    int64
 	DefaultPageSize int
 	MaxPageSize     int
+	ServiceName     string           // Name of this service
+	InternalEndpoints map[string]bool  // Service-to-service only RPCs
+}
+
+// UserServiceConfig holds user service client configuration
+type UserServiceConfig struct {
+	URL     string
+	Timeout time.Duration
 }
 
 // Load loads configuration from environment variables
@@ -115,6 +124,12 @@ func Load() (*Config, error) {
 			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
 			DefaultPageSize: getEnvInt("DEFAULT_PAGE_SIZE", 20),
 			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
+			ServiceName:     getEnv("SERVICE_NAME", "chat-service"),
+			InternalEndpoints: make(map[string]bool),
+		},
+		UserService: UserServiceConfig{
+			URL:     getEnv("USER_SERVICE_URL", "http://localhost:8001"),
+			Timeout: getEnvDuration("USER_SERVICE_TIMEOUT", 5*time.Second),
 		},
 	}
 
@@ -172,6 +187,14 @@ func (c *Config) validate() error {
 	}
 	if c.Service.MaxPageSize < c.Service.DefaultPageSize {
 		return fmt.Errorf("MAX_PAGE_SIZE must be >= DEFAULT_PAGE_SIZE")
+	}
+
+	// User Service Configuration
+	if c.UserService.URL == "" {
+		return fmt.Errorf("USER_SERVICE_URL is required")
+	}
+	if c.UserService.Timeout <= 0 {
+		return fmt.Errorf("USER_SERVICE_TIMEOUT must be positive")
 	}
 
 	return nil

@@ -249,8 +249,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 	userID := h.resolveUserID(ctx, stream.RequestHeader().Get("X-User-ID"))
 	clientID := uuid.New().String()
 
-	// Update user online status in database and Redis
-	h.repo.UpdateUserOnlineStatus(ctx, userID, true)
+	// Update user online status in Redis (database table removed)
 	h.service.SetUserOnlineStatus(ctx, userID, true)
 
 	// Broadcast user came online
@@ -290,8 +289,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		unregister()
 		<-done
 
-		// Update user offline status when disconnecting (database and Redis)
-		h.repo.UpdateUserOnlineStatus(ctx, userID, false)
+		// Update user offline status when disconnecting (Redis only, database table removed)
 		h.service.SetUserOnlineStatus(ctx, userID, false)
 
 		// Broadcast user went offline (to OTHER clients only; this client is unregistered now).

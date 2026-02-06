@@ -17,8 +17,15 @@ type Config struct {
 	Database    DatabaseConfig
 	Redis       RedisConfig
 	S3          S3Config
+	Kafka       KafkaConfig
 	Service     ServiceConfig
 	UserService UserServiceConfig
+}
+
+// KafkaConfig holds Kafka configuration for publishing chat events
+type KafkaConfig struct {
+	Brokers        []string
+	TopicChatEvents string
 }
 
 // ServerConfig holds server-related configuration
@@ -119,6 +126,10 @@ func Load() (*Config, error) {
 			UsePathStyle:    getEnvBool("S3_USE_PATH_STYLE", true),
 			UseSSL:          getEnvBool("S3_USE_SSL", false),
 			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
+		},
+		Kafka: KafkaConfig{
+			Brokers:          getEnvSlice("KAFKA_BROKERS", []string{"localhost:9092"}),
+			TopicChatEvents:  getEnv("KAFKA_TOPIC_CHAT_EVENTS", "chat.events"),
 		},
 		Service: ServiceConfig{
 			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB

@@ -7,6 +7,7 @@ require (
 	connectrpc.com/grpcreflect v1.3.0
 	git.xsenth.com/neosenth/vihi-gen-go v0.0.31
 	github.com/aws/aws-sdk-go-v2 v1.41.1
+	github.com/segmentio/kafka-go v0.4.47
 	github.com/aws/aws-sdk-go-v2/config v1.32.7
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.7
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.95.1

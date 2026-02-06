@@ -21,6 +21,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
+	"git.xsenth.com/neosenth/vihi-chat-service/pkg/kafka"
 	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
 
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
@@ -119,8 +120,21 @@ func main() {
 		Config:   cfg,
 	})
 
+	// Optional Kafka publisher for chat.events (notification service and others)
+	var chatPublisher *kafka.Publisher
+	if len(cfg.Kafka.Brokers) > 0 && cfg.Kafka.TopicChatEvents != "" {
+		var errKafka error
+		chatPublisher, errKafka = kafka.NewPublisher(cfg.Kafka.Brokers, cfg.Kafka.TopicChatEvents)
+		if errKafka != nil {
+			logger.Warn("Kafka chat publisher disabled", "error", errKafka)
+		} else {
+			defer chatPublisher.Close()
+			logger.Info("Kafka chat publisher enabled", "topic", cfg.Kafka.TopicChatEvents)
+		}
+	}
+
 	// Initialize handler
-	chatHandler := handler.NewChatHandler(cfg, repo, chatService)
+	chatHandler := handler.NewChatHandler(cfg, repo, chatService, chatPublisher)
 
 	// Create interceptors
 	interceptors := connect.WithInterceptors(

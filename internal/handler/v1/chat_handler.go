@@ -10,6 +10,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
+	"git.xsenth.com/neosenth/vihi-chat-service/pkg/kafka"
 
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
@@ -22,20 +23,21 @@ import (
 
 type ChatHandler struct {
 	chatv1connect.UnimplementedChatServiceHandler
-	repo    *repository.ChatRepository
-	service *service.ChatService
-	hub     *streaming.Hub
-	cfg     *config.Config
+	repo          *repository.ChatRepository
+	service       *service.ChatService
+	hub           *streaming.Hub
+	cfg           *config.Config
+	chatPublisher *kafka.Publisher
 }
 
-func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService) *ChatHandler {
+func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *kafka.Publisher) *ChatHandler {
 	hub := streaming.NewHub()
-
 	return &ChatHandler{
-		repo:    repo,
-		service: svc,
-		hub:     hub,
-		cfg:     cfg,
+		repo:          repo,
+		service:       svc,
+		hub:           hub,
+		cfg:           cfg,
+		chatPublisher: chatPublisher,
 	}
 }
 
@@ -156,10 +158,23 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				MessageSent: &chatv1.MessageSent{Message: msg},
 			},
 		}
-		// Send to all participants (excluding sender - they already have it)
+		contentPreview := msg.Content
+		if len(contentPreview) > 100 {
+			contentPreview = contentPreview[:100] + "..."
+		}
 		for _, participantID := range participants {
 			if participantID != userID {
 				h.hub.SendToUser(participantID, event)
+				if h.chatPublisher != nil {
+					_ = h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
+						MessageID:      msg.Id,
+						ConversationID: msg.ConversationId,
+						SenderID:       userID,
+						RecipientID:    participantID,
+						Content:        contentPreview,
+						Timestamp:      msg.CreatedAt,
+					})
+				}
 			}
 		}
 	} else {

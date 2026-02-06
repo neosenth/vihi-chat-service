@@ -122,8 +122,8 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 	return results, total, nil
 }
 
-// toUserInfo converts a proto User to UserInfo
-func (c *UserClient) toUserInfo(user *userv1.User) *UserInfo {
+// toUserInfo converts a proto PublicUser to UserInfo
+func (c *UserClient) toUserInfo(user *userv1.PublicUser) *UserInfo {
 	if user == nil {
 		return nil
 	}
@@ -138,8 +138,7 @@ func (c *UserClient) toUserInfo(user *userv1.User) *UserInfo {
 		info.AvatarURL = user.AvatarUrl
 	}
 
-	// Note: verified field doesn't exist in the proto, but we can check other fields if needed
-	// For now, we'll leave it as false or check if needed
+	// PublicUser does not expose verified; leave as false
 
 	return info
 }

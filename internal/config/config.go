@@ -129,7 +129,7 @@ func Load() (*Config, error) {
 		},
 		Kafka: KafkaConfig{
 			Brokers:          getEnvSlice("KAFKA_BROKERS", []string{"localhost:9092"}),
-			TopicChatEvents:  getEnv("KAFKA_TOPIC_CHAT_EVENTS", "chat.events"),
+			TopicChatEvents:  getEnv("KAFKA_TOPIC_CHAT_EVENTS", "vihi.chat.events.v1"),
 		},
 		Service: ServiceConfig{
 			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB

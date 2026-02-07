@@ -754,14 +754,14 @@ func (r *ChatRepository) DeleteMessage(ctx context.Context, msgID, userID string
 
 func (r *ChatRepository) GetUnreadCounts(ctx context.Context, userID string) (map[string]int32, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT conversation_id, COUNT(*) as unread_count
+		SELECT m.conversation_id, COUNT(*) as unread_count
 		FROM messages m
 		LEFT JOIN message_reads mr ON mr.message_id = m.id AND mr.user_id = $1
 		INNER JOIN conversation_participants cp ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
 		WHERE m.is_deleted = false 
 		  AND m.sender_id != $1
 		  AND mr.message_id IS NULL
-		GROUP BY conversation_id
+		GROUP BY m.conversation_id
 	`, userID)
 	if err != nil {
 		return nil, err

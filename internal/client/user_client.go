@@ -31,6 +31,8 @@ type UserClientConfig struct {
 type UserInfo struct {
 	ID        string
 	Username  string
+	FirstName string
+	LastName  string
 	AvatarURL string
 	Bio       string
 	Verified  bool
@@ -129,9 +131,11 @@ func (c *UserClient) toUserInfo(user *userv1.PublicUser) *UserInfo {
 	}
 
 	info := &UserInfo{
-		ID:       user.Id,
-		Username: user.Username,
-		Bio:      user.Bio,
+		ID:        user.Id,
+		Username:  user.Username,
+		FirstName: user.FirstName,
+		LastName:  user.LastName,
+		Bio:       user.Bio,
 	}
 
 	if user.AvatarUrl != "" {

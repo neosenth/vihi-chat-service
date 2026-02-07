@@ -196,13 +196,21 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 						UserId: p.UserID,
 					}
 
-					// Use user-service data if available, otherwise fallback to stored username
+					// Use user-service data if available, otherwise fallback to stored username, then user ID (never send empty)
 					if userInfo, ok := participantMap[p.UserID]; ok {
-						participant.Username = userInfo.Username
+						participant.FirstName = userInfo.FirstName
+						participant.LastName = userInfo.LastName
+						if userInfo.Username != "" {
+							participant.Username = userInfo.Username
+						} else if p.Username != "" {
+							participant.Username = p.Username
+						} else {
+							participant.Username = p.UserID
+						}
 					} else if p.Username != "" {
 						participant.Username = p.Username
 					} else {
-						participant.Username = p.UserID // Fallback
+						participant.Username = p.UserID
 					}
 
 					conv.Participants = append(conv.Participants, participant)
@@ -353,13 +361,21 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 				UserId: p.UserID,
 			}
 
-			// Use user-service data if available, otherwise fallback to stored username
+			// Use user-service data if available, otherwise fallback to stored username, then user ID (never send empty)
 			if userInfo, ok := participantMap[p.UserID]; ok {
-				participant.Username = userInfo.Username
+				participant.FirstName = userInfo.FirstName
+				participant.LastName = userInfo.LastName
+				if userInfo.Username != "" {
+					participant.Username = userInfo.Username
+				} else if p.Username != "" {
+					participant.Username = p.Username
+				} else {
+					participant.Username = p.UserID
+				}
 			} else if p.Username != "" {
 				participant.Username = p.Username
 			} else {
-				participant.Username = p.UserID // Fallback
+				participant.Username = p.UserID
 			}
 
 			conv.Participants = append(conv.Participants, participant)

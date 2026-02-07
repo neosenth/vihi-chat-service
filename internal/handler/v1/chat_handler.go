@@ -3,7 +3,6 @@ package v1
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"time"
 
@@ -54,22 +53,7 @@ func userIDFromContext(ctx context.Context) (string, error) {
 	return userID, nil
 }
 
-// resolveUserID normalizes a caller identifier to the canonical user id (for presence).
-// If raw is empty, returns empty. Otherwise tries user id then username lookup.
-func (h *ChatHandler) resolveUserID(ctx context.Context, raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if _, err := h.repo.GetUserByID(ctx, raw); err == nil {
-		return raw
-	}
-	if id, err := h.repo.GetUserIDByUsername(ctx, raw); err == nil && id != "" {
-		return id
-	}
-	return raw
-}
-
+// user_id from gateway (X-User-ID) is the only stable identifier; we do not resolve username.
 func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request[chatv1.GetConversationsRequest]) (*connect.Response[chatv1.GetConversationsResponse], error) {
 	userID, err := userIDFromContext(ctx)
 	if err != nil {
@@ -254,11 +238,7 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 	if !ok {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
 	}
-	resolvedID := h.resolveUserID(ctx, userID)
-	if resolvedID == "" {
-		resolvedID = userID
-	}
-	count, err := h.repo.MarkAsRead(ctx, req.Msg.GetConversationId(), req.Msg.GetMessageId(), resolvedID)
+	count, err := h.repo.MarkAsRead(ctx, req.Msg.GetConversationId(), req.Msg.GetMessageId(), userID)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +251,7 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 				MessageRead: &chatv1.MessageRead{
 					ConversationId: req.Msg.GetConversationId(),
 					MessageId:      req.Msg.GetMessageId(),
-					UserId:         resolvedID,
+					UserId:         userID,
 					ReadAt:         time.Now().Unix(),
 				},
 			},
@@ -280,7 +260,7 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 		if err == nil {
 			var recipientIDs []string
 			for _, participantID := range participants {
-				if participantID != resolvedID {
+				if participantID != userID {
 					recipientIDs = append(recipientIDs, participantID)
 				}
 			}
@@ -326,9 +306,6 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 	userID, err := userIDFromContext(ctx)
 	if err != nil {
 		return err
-	}
-	if resolved := h.resolveUserID(ctx, userID); resolved != "" {
-		userID = resolved
 	}
 	clientID := uuid.New().String()
 

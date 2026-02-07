@@ -14,7 +14,7 @@ import (
 )
 
 // UserClient handles communication with the User Service.
-// GetUser/GetUsersBatch use InternalUserService (service-to-service). GetUserByUsername/SearchUsers use public UserService.
+// All lookups use InternalUserService (service-to-service) with X-Service-Name.
 type UserClient struct {
 	internalClient userv1connect.InternalUserServiceClient
 	publicClient   userv1connect.UserServiceClient
@@ -84,13 +84,14 @@ func (c *UserClient) GetUser(ctx context.Context, userID string) (*UserInfo, err
 	return c.toUserInfo(resp.Msg.User), nil
 }
 
-// GetUserByUsername retrieves a user by username
+// GetUserByUsername retrieves a user by username (internal endpoint - service-to-service only)
 func (c *UserClient) GetUserByUsername(ctx context.Context, username string) (*UserInfo, error) {
 	req := connect.NewRequest(&userv1.GetUserByUsernameRequest{
 		Username: username,
 	})
+	req.Header().Set("X-Service-Name", c.serviceName)
 
-	resp, err := c.publicClient.GetUserByUsername(ctx, req)
+	resp, err := c.internalClient.GetUserByUsername(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user by username: %w", err)
 	}
@@ -102,7 +103,7 @@ func (c *UserClient) GetUserByUsername(ctx context.Context, username string) (*U
 	return c.toUserInfo(resp.Msg.User), nil
 }
 
-// SearchUsers searches for users by query
+// SearchUsers searches for users by query (internal endpoint - service-to-service only)
 func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offset int) ([]*UserInfo, int64, error) {
 	req := connect.NewRequest(&userv1.SearchUsersRequest{
 		Query: query,
@@ -111,8 +112,9 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 			PageSize: int32(limit),
 		},
 	})
+	req.Header().Set("X-Service-Name", c.serviceName)
 
-	resp, err := c.publicClient.SearchUsers(ctx, req)
+	resp, err := c.internalClient.SearchUsers(ctx, req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to search users: %w", err)
 	}
@@ -153,23 +155,26 @@ func (c *UserClient) toUserInfo(user *userv1.PublicUser) *UserInfo {
 	return info
 }
 
-// GetUsersBatch retrieves multiple users by their IDs (helper for batch operations)
+// GetUsersBatch retrieves multiple users by their IDs (internal endpoint - single RPC)
 func (c *UserClient) GetUsersBatch(ctx context.Context, userIDs []string) (map[string]*UserInfo, error) {
-	// Since user-service doesn't have a batch GetUsers method,
-	// we'll fetch them individually with a reasonable concurrency limit
-	// For now, we'll do sequential calls. In production, consider:
-	// 1. Adding a GetUsers batch endpoint to user-service
-	// 2. Using goroutines with a semaphore for concurrency control
+	if len(userIDs) == 0 {
+		return make(map[string]*UserInfo), nil
+	}
+	req := connect.NewRequest(&userv1.GetUsersBatchRequest{
+		Ids: userIDs,
+	})
+	req.Header().Set("X-Service-Name", c.serviceName)
 
-	results := make(map[string]*UserInfo)
-	for _, userID := range userIDs {
-		user, err := c.GetUser(ctx, userID)
-		if err != nil {
-			// Log error but continue with other users
-			continue
-		}
-		results[userID] = user
+	resp, err := c.internalClient.GetUsersBatch(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get users batch: %w", err)
 	}
 
+	results := make(map[string]*UserInfo, len(resp.Msg.Users))
+	for _, user := range resp.Msg.Users {
+		if user != nil && user.Id != "" {
+			results[user.Id] = c.toUserInfo(user)
+		}
+	}
 	return results, nil
 }

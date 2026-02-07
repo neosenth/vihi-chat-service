@@ -38,7 +38,8 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 }
 
 func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
-	// Query without JOIN to users table; fetch limit+1 to determine HasNext
+	// Restrict to conversations where current user is a participant (cp_me);
+	// aggregate ALL participants per conversation (cp) so response includes the "other" user.
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at,
                json_agg(json_build_object(
@@ -47,7 +48,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
                    'avatar_url', cp.avatar_url,
                    'last_read_at', cp.last_read_at,
                    'is_muted', cp.is_muted
-               )) as participants,
+               )) FILTER (WHERE cp.user_id IS NOT NULL) as participants,
                m.content as last_message_content,
                m.created_at as last_message_time,
                COALESCE((
@@ -60,11 +61,11 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
                      AND mr.message_id IS NULL
                ), 0) as unread_count
         FROM conversations c
+        INNER JOIN conversation_participants cp_me ON c.id = cp_me.conversation_id AND cp_me.user_id = $1
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
         LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
                          AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
-        WHERE cp.user_id = $1
-        GROUP BY c.id, c.type, c.created_at, c.updated_at, 
+        GROUP BY c.id, c.type, c.created_at, c.updated_at,
                  m.content, m.created_at
         ORDER BY c.updated_at DESC
         LIMIT $2 OFFSET $3
@@ -170,13 +171,17 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		}
 
 		// Fetch users in batch (InternalUserService - no user JWT required)
-		users, _ := r.userClient.GetUsersBatch(ctx, uniqueParticipantIDs)
-		for _, user := range users {
-			participantMap[user.ID] = user
-		}
-		log.Info().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch result")
-		if len(users) < len(uniqueParticipantIDs) {
-			log.Warn().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
+		users, err := r.userClient.GetUsersBatch(ctx, uniqueParticipantIDs)
+		if err != nil {
+			log.Warn().Err(err).Int("requested", len(uniqueParticipantIDs)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch failed, using DB fallback for participant names")
+		} else {
+			for _, user := range users {
+				participantMap[user.ID] = user
+			}
+			log.Info().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch result")
+			if len(users) < len(uniqueParticipantIDs) {
+				log.Warn().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
+			}
 		}
 	}
 
@@ -363,9 +368,13 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	// Fetch user info from user-service
 	participantMap := make(map[string]*client.UserInfo)
 	if len(participantIDs) > 0 {
-		users, _ := r.userClient.GetUsersBatch(ctx, participantIDs)
-		for _, user := range users {
-			participantMap[user.ID] = user
+		users, err := r.userClient.GetUsersBatch(ctx, participantIDs)
+		if err != nil {
+			log.Warn().Err(err).Strs("participantIDs", participantIDs).Msg("getConversationByID: GetUsersBatch failed, using DB fallback for participant names")
+		} else {
+			for _, user := range users {
+				participantMap[user.ID] = user
+			}
 		}
 	}
 
@@ -542,9 +551,13 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		}
 
 		// Fetch users in batch
-		users, _ := r.userClient.GetUsersBatch(ctx, uniqueSenderIDs)
-		for _, user := range users {
-			senderMap[user.ID] = user
+		users, err := r.userClient.GetUsersBatch(ctx, uniqueSenderIDs)
+		if err != nil {
+			log.Warn().Err(err).Strs("senderIDs", uniqueSenderIDs).Msg("GetMessages: GetUsersBatch failed, sender display will use ID fallback")
+		} else {
+			for _, user := range users {
+				senderMap[user.ID] = user
+			}
 		}
 	}
 
@@ -729,16 +742,6 @@ func (r *ChatRepository) GetUserByID(ctx context.Context, userID string) (*map[s
 	// If needed, can be fetched from ChatService.GetUserOnlineStatus()
 
 	return &user, nil
-}
-
-// GetUserIDByUsername returns the canonical user ID for a username.
-func (r *ChatRepository) GetUserIDByUsername(ctx context.Context, username string) (string, error) {
-	// Use user-service to get user by username
-	userInfo, err := r.userClient.GetUserByUsername(ctx, username)
-	if err != nil {
-		return "", fmt.Errorf("failed to get user by username: %w", err)
-	}
-	return userInfo.ID, nil
 }
 
 // SetUserOffline removed - online status is managed in Redis via ChatService

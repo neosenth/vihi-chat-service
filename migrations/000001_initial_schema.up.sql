@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 
 -- Conversation participants table
--- Note: user_id references users in user-service, not a local table
+-- Note: user_id references users in user-service, not a local table.
+-- user_id is the only stable identifier; username/avatar_url are display cache only (do not use for lookups/joins).
 CREATE TABLE IF NOT EXISTS conversation_participants (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,

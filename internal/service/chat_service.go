@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
@@ -13,24 +13,25 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// UploadSession stores temporary upload info
+// uploadSessionTTL is how long upload session metadata is kept in Redis (align with presigned URL expiry).
+const uploadSessionTTL = 24 * time.Hour
+
+// UploadSession stores temporary upload info (stored in Redis)
 type UploadSession struct {
-	UploadID    string
-	Filename    string
-	ContentType string
-	MessageType chatv1.MessageType
-	S3Key       string
-	CreatedAt   time.Time
+	UploadID    string         `json:"upload_id"`
+	Filename    string         `json:"filename"`
+	ContentType string         `json:"content_type"`
+	MessageType chatv1.MessageType `json:"message_type"`
+	S3Key       string         `json:"s3_key"`
+	CreatedAt   time.Time      `json:"created_at"`
 }
 
 // ChatService handles chat business logic
 type ChatService struct {
-	repo           *repository.ChatRepository
-	s3Client       *s3.Client
-	redis          *redis.Client
-	cfg            *config.Config
-	uploadSessions map[string]*UploadSession
-	sessionsMutex  sync.RWMutex
+	repo     *repository.ChatRepository
+	s3Client *s3.Client
+	redis    *redis.Client
+	cfg      *config.Config
 }
 
 // ChatServiceConfig holds dependencies for ChatService
@@ -44,12 +45,15 @@ type ChatServiceConfig struct {
 // New creates a new ChatService with injected dependencies
 func New(deps ChatServiceConfig) *ChatService {
 	return &ChatService{
-		repo:           deps.Repo,
-		s3Client:       deps.S3Client,
-		redis:          deps.Redis,
-		cfg:            deps.Config,
-		uploadSessions: make(map[string]*UploadSession),
+		repo:     deps.Repo,
+		s3Client: deps.S3Client,
+		redis:    deps.Redis,
+		cfg:      deps.Config,
 	}
+}
+
+func (svc *ChatService) uploadSessionKey(uploadID string) string {
+	return fmt.Sprintf("%s:upload_session:%s", svc.cfg.Redis.KeyPrefix, uploadID)
 }
 
 // InitiateMediaUpload creates a presigned URL for media upload
@@ -59,9 +63,8 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string
 		return nil, fmt.Errorf("failed to generate presigned URL: %w", err)
 	}
 
-	// Store upload session for later confirmation
-	svc.sessionsMutex.Lock()
-	svc.uploadSessions[result.UploadID] = &UploadSession{
+	// Store upload session in Redis for later confirmation (survives restarts and works across replicas)
+	session := &UploadSession{
 		UploadID:    result.UploadID,
 		Filename:    filename,
 		ContentType: contentType,
@@ -69,7 +72,14 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string
 		S3Key:       result.S3Key,
 		CreatedAt:   time.Now(),
 	}
-	svc.sessionsMutex.Unlock()
+	data, err := json.Marshal(session)
+	if err != nil {
+		return nil, fmt.Errorf("marshal upload session: %w", err)
+	}
+	key := svc.uploadSessionKey(result.UploadID)
+	if err := svc.redis.Set(ctx, key, data, uploadSessionTTL).Err(); err != nil {
+		return nil, fmt.Errorf("store upload session: %w", err)
+	}
 
 	return &chatv1.InitiateMediaUploadResponse{
 		UploadId:  result.UploadID,
@@ -81,45 +91,38 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string
 
 // ConfirmMediaUpload validates and confirms a media upload
 func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag string) (*chatv1.ConfirmMediaUploadResponse, error) {
-	// Get upload session
-	svc.sessionsMutex.RLock()
-	session, exists := svc.uploadSessions[uploadID]
-	svc.sessionsMutex.RUnlock()
-
-	var s3Key, contentType, filename string
-	var msgType chatv1.MessageType
-	if exists {
-		s3Key = session.S3Key
-		contentType = session.ContentType
-		filename = session.Filename
-		msgType = session.MessageType
-	} else {
-		// Fallback - try to find the object
-		s3Key = uploadID
-		contentType = "application/octet-stream"
-		filename = uploadID
-		msgType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
+	key := svc.uploadSessionKey(uploadID)
+	data, err := svc.redis.Get(ctx, key).Bytes()
+	if err == redis.Nil {
+		return nil, fmt.Errorf("upload session expired or not found: %s", uploadID)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("get upload session: %w", err)
+	}
+
+	var session UploadSession
+	if err := json.Unmarshal(data, &session); err != nil {
+		return nil, fmt.Errorf("decode upload session: %w", err)
+	}
+
+	s3Key := session.S3Key
+	contentType := session.ContentType
+	filename := session.Filename
+	msgType := session.MessageType
 
 	// Verify object exists in S3
-	_, err := svc.s3Client.HeadObject(ctx, svc.s3Client.GetMediaBucket(), s3Key)
-	if err != nil {
-		// Object might still be uploading - don't fail
-	}
+	_, _ = svc.s3Client.HeadObject(ctx, svc.s3Client.GetMediaBucket(), s3Key)
 
 	// Build public URL for media access
 	mediaURL := svc.s3Client.GetPublicURL(svc.s3Client.GetMediaBucket(), s3Key)
 
-	// Generate thumbnail URL (for images/videos)
 	var thumbnailURL string
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE || msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO {
 		thumbnailURL = mediaURL
 	}
 
-	// Clean up session
-	svc.sessionsMutex.Lock()
-	delete(svc.uploadSessions, uploadID)
-	svc.sessionsMutex.Unlock()
+	// Remove session from Redis so it can't be reused
+	_ = svc.redis.Del(ctx, key).Err()
 
 	return &chatv1.ConfirmMediaUploadResponse{
 		MediaUrl:     mediaURL,

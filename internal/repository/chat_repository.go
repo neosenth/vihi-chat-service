@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -34,8 +36,8 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	}
 }
 
-func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, error) {
-	// Query without JOIN to users table
+func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
+	// Query without JOIN to users table; fetch limit+1 to determine HasNext
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at,
                json_agg(json_build_object(
@@ -75,9 +77,10 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := r.db.Query(ctx, query, userID, limit, offset)
+	queryLimit := limit + 1 // fetch one extra to determine HasNext
+	rows, err := r.db.Query(ctx, query, userID, queryLimit, offset)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
@@ -104,7 +107,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		)
 
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		// Convert timestamps to Unix milliseconds
@@ -172,6 +175,11 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		}
 	}
 
+	hasNext := len(convsData) > int(limit)
+	if hasNext {
+		convsData = convsData[:int(limit)]
+	}
+
 	// Populate participants with user-service data
 	var conversations []*chatv1.Conversation
 	for _, cd := range convsData {
@@ -207,7 +215,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		conversations = append(conversations, &conv)
 	}
 
-	return conversations, nil
+	return conversations, hasNext, nil
 }
 
 func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string) (*chatv1.Conversation, bool, error) {
@@ -389,7 +397,7 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	return err
 }
 
-func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, error) {
+func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at,
@@ -411,9 +419,10 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := r.db.Query(ctx, query, convID, limit, offset)
+	queryLimit := limit + 1 // fetch one extra to determine HasNext
+	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
@@ -432,7 +441,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 			&content, &messageTypeStr, &mediaUrl,
 			&mediaThumbnailUrl, &createdAt, &updatedAt, &readBy)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		// Collect sender ID
@@ -479,6 +488,11 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		messages = append(messages, &msg)
 	}
 
+	hasNext := len(messages) > int(limit)
+	if hasNext {
+		messages = messages[:int(limit)]
+	}
+
 	// Batch fetch sender info from user-service
 	senderMap := make(map[string]*client.UserInfo)
 	if len(senderIDs) > 0 {
@@ -515,7 +529,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		}
 	}
 
-	return messages, nil
+	return messages, hasNext, nil
 }
 
 func (r *ChatRepository) GetConversationParticipants(ctx context.Context, convID string) ([]string, error) {
@@ -537,6 +551,38 @@ func (r *ChatRepository) GetConversationParticipants(ctx context.Context, convID
 		userIDs = append(userIDs, userID)
 	}
 	return userIDs, nil
+}
+
+// IsParticipant returns true if userID is a participant of the conversation.
+func (r *ChatRepository) IsParticipant(ctx context.Context, convID, userID string) (bool, error) {
+	var exists int
+	err := r.db.QueryRow(ctx, `
+		SELECT 1 FROM conversation_participants
+		WHERE conversation_id = $1::uuid AND user_id = $2
+		LIMIT 1
+	`, convID, userID).Scan(&exists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+// GetConversationIDByMessageID returns the conversation ID for a message, or empty string if not found.
+func (r *ChatRepository) GetConversationIDByMessageID(ctx context.Context, messageID string) (string, error) {
+	var convID string
+	err := r.db.QueryRow(ctx, `
+		SELECT conversation_id FROM messages WHERE id = $1::uuid LIMIT 1
+	`, messageID).Scan(&convID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return convID, nil
 }
 
 func (r *ChatRepository) UpdateConversationLastMessage(ctx context.Context, convID string, msg *chatv1.Message) error {

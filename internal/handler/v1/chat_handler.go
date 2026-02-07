@@ -2,11 +2,13 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
@@ -26,44 +28,42 @@ type ChatHandler struct {
 	repo          *repository.ChatRepository
 	service       *service.ChatService
 	hub           *streaming.Hub
+	bridge        *streaming.HubBridge
 	cfg           *config.Config
 	chatPublisher *kafka.Publisher
 }
 
-func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *kafka.Publisher) *ChatHandler {
-	hub := streaming.NewHub()
+func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *kafka.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
 	return &ChatHandler{
 		repo:          repo,
 		service:       svc,
 		hub:           hub,
+		bridge:        bridge,
 		cfg:           cfg,
 		chatPublisher: chatPublisher,
 	}
 }
 
-// getUserIDFromRequest extracts user ID from request headers
-func getUserIDFromRequest[T any](req *connect.Request[T]) string {
-	userID := req.Header().Get("X-User-ID")
+// userIDFromContext returns the authenticated user ID from context (set by auth interceptor).
+// Returns non-nil error with CodeUnauthenticated if missing (should not happen for protected RPCs).
+func userIDFromContext(ctx context.Context) (string, error) {
+	userID := middleware.GetUserIDFromContext(ctx)
 	if userID == "" {
-		return "user123" // Default fallback - will be replaced by actual username
+		return "", connect.NewError(connect.CodeUnauthenticated, errors.New("authentication required"))
 	}
-	return userID
+	return userID, nil
 }
 
-// resolveUserID normalizes a caller identifier to the canonical users.id.
-//
-// Clients sometimes (legacy) send username instead of id. For realtime presence,
-// we want to broadcast a stable id so other clients can match consistently.
+// resolveUserID normalizes a caller identifier to the canonical user id (for presence).
+// If raw is empty, returns empty. Otherwise tries user id then username lookup.
 func (h *ChatHandler) resolveUserID(ctx context.Context, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "user123"
+		return ""
 	}
-	// If it's already a user id, keep it.
 	if _, err := h.repo.GetUserByID(ctx, raw); err == nil {
 		return raw
 	}
-	// Otherwise, try to treat it as username.
 	if id, err := h.repo.GetUserIDByUsername(ctx, raw); err == nil && id != "" {
 		return id
 	}
@@ -71,8 +71,11 @@ func (h *ChatHandler) resolveUserID(ctx context.Context, raw string) string {
 }
 
 func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request[chatv1.GetConversationsRequest]) (*connect.Response[chatv1.GetConversationsResponse], error) {
-	userID := getUserIDFromRequest(req)
-	conversations, err := h.repo.GetConversations(ctx, userID, req.Msg.GetPagination())
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conversations, hasNext, err := h.repo.GetConversations(ctx, userID, req.Msg.GetPagination())
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +83,7 @@ func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request
 	paginationResp := &commonv1.PaginationResponse{
 		Page:        paginationReq.GetPage(),
 		PageSize:    paginationReq.GetPageSize(),
-		HasNext:     false, // TODO: calculate based on results
+		HasNext:     hasNext,
 		HasPrevious: paginationReq.GetPage() > 1,
 	}
 	return connect.NewResponse(&chatv1.GetConversationsResponse{
@@ -90,7 +93,10 @@ func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request
 }
 
 func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.Request[chatv1.GetOrCreateConversationRequest]) (*connect.Response[chatv1.GetOrCreateConversationResponse], error) {
-	userID := getUserIDFromRequest(req)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, req.Msg.GetOtherUserId())
 	if err != nil {
 		return nil, err
@@ -102,8 +108,11 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 }
 
 func (h *ChatHandler) DeleteConversation(ctx context.Context, req *connect.Request[chatv1.DeleteConversationRequest]) (*connect.Response[chatv1.DeleteConversationResponse], error) {
-	userID := getUserIDFromRequest(req)
-	err := h.repo.DeleteConversation(ctx, req.Msg.GetConversationId(), userID)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = h.repo.DeleteConversation(ctx, req.Msg.GetConversationId(), userID)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +122,17 @@ func (h *ChatHandler) DeleteConversation(ctx context.Context, req *connect.Reque
 }
 
 func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chatv1.SendMessageRequest]) (*connect.Response[chatv1.SendMessageResponse], error) {
-	userID := getUserIDFromRequest(req)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := h.repo.IsParticipant(ctx, req.Msg.GetConversationId(), userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
 
 	// Get message type - default to TEXT if not specified
 	msgType := req.Msg.GetMessageType()
@@ -158,13 +177,14 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				MessageSent: &chatv1.MessageSent{Message: msg},
 			},
 		}
+		var recipientIDs []string
 		contentPreview := msg.Content
 		if len(contentPreview) > 100 {
 			contentPreview = contentPreview[:100] + "..."
 		}
 		for _, participantID := range participants {
 			if participantID != userID {
-				h.hub.SendToUser(participantID, event)
+				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
 					_ = h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
 						MessageID:      msg.Id,
@@ -177,9 +197,10 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				}
 			}
 		}
+		h.bridge.PublishToUsers(ctx, recipientIDs, event)
 	} else {
 		// Fallback: broadcast to all if we can't get participants
-		h.hub.Broadcast(&chatv1.ChatEvent{
+		h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_MessageSent{
 				MessageSent: &chatv1.MessageSent{Message: msg},
 			},
@@ -193,7 +214,18 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 }
 
 func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chatv1.GetMessagesRequest]) (*connect.Response[chatv1.GetMessagesResponse], error) {
-	messages, err := h.repo.GetMessages(ctx, req.Msg.GetConversationId(), req.Msg.GetPagination())
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := h.repo.IsParticipant(ctx, req.Msg.GetConversationId(), userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+	messages, hasNext, err := h.repo.GetMessages(ctx, req.Msg.GetConversationId(), req.Msg.GetPagination())
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +233,7 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	paginationResp := &commonv1.PaginationResponse{
 		Page:        paginationReq.GetPage(),
 		PageSize:    paginationReq.GetPageSize(),
-		HasNext:     false, // TODO: calculate based on results
+		HasNext:     hasNext,
 		HasPrevious: paginationReq.GetPage() > 1,
 	}
 	return connect.NewResponse(&chatv1.GetMessagesResponse{
@@ -211,8 +243,22 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 }
 
 func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv1.MarkAsReadRequest]) (*connect.Response[chatv1.MarkAsReadResponse], error) {
-	userID := h.resolveUserID(ctx, getUserIDFromRequest(req))
-	count, err := h.repo.MarkAsRead(ctx, req.Msg.GetConversationId(), req.Msg.GetMessageId(), userID)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := h.repo.IsParticipant(ctx, req.Msg.GetConversationId(), userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+	resolvedID := h.resolveUserID(ctx, userID)
+	if resolvedID == "" {
+		resolvedID = userID
+	}
+	count, err := h.repo.MarkAsRead(ctx, req.Msg.GetConversationId(), req.Msg.GetMessageId(), resolvedID)
 	if err != nil {
 		return nil, err
 	}
@@ -225,18 +271,20 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 				MessageRead: &chatv1.MessageRead{
 					ConversationId: req.Msg.GetConversationId(),
 					MessageId:      req.Msg.GetMessageId(),
-					UserId:         userID,
+					UserId:         resolvedID,
 					ReadAt:         time.Now().Unix(),
 				},
 			},
 		}
 		participants, err := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
 		if err == nil {
+			var recipientIDs []string
 			for _, participantID := range participants {
-				if participantID != userID {
-					h.hub.SendToUser(participantID, event)
+				if participantID != resolvedID {
+					recipientIDs = append(recipientIDs, participantID)
 				}
 			}
+			h.bridge.PublishToUsers(ctx, recipientIDs, event)
 		}
 	}
 
@@ -247,9 +295,24 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 }
 
 func (h *ChatHandler) DeleteMessage(ctx context.Context, req *connect.Request[chatv1.DeleteMessageRequest]) (*connect.Response[chatv1.DeleteMessageResponse], error) {
-	userID := getUserIDFromRequest(req)
-
-	err := h.repo.DeleteMessage(ctx, req.Msg.GetMessageId(), userID)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	convID, err := h.repo.GetConversationIDByMessageID(ctx, req.Msg.GetMessageId())
+	if err != nil {
+		return nil, err
+	}
+	if convID != "" {
+		ok, err := h.repo.IsParticipant(ctx, convID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+		}
+	}
+	err = h.repo.DeleteMessage(ctx, req.Msg.GetMessageId(), userID)
 	if err != nil {
 		return nil, err
 	}
@@ -260,15 +323,20 @@ func (h *ChatHandler) DeleteMessage(ctx context.Context, req *connect.Request[ch
 }
 
 func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStream[chatv1.ChatEvent, chatv1.ChatEvent]) error {
-	// Extract user ID from stream headers
-	userID := h.resolveUserID(ctx, stream.RequestHeader().Get("X-User-ID"))
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	if resolved := h.resolveUserID(ctx, userID); resolved != "" {
+		userID = resolved
+	}
 	clientID := uuid.New().String()
 
 	// Update user online status in Redis (database table removed)
 	h.service.SetUserOnlineStatus(ctx, userID, true)
 
 	// Broadcast user came online
-	h.hub.Broadcast(&chatv1.ChatEvent{
+	h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
 		Event: &chatv1.ChatEvent_Presence{
 			Presence: &chatv1.UserPresence{
 				UserId:     userID,
@@ -308,7 +376,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		h.service.SetUserOnlineStatus(ctx, userID, false)
 
 		// Broadcast user went offline (to OTHER clients only; this client is unregistered now).
-		h.hub.Broadcast(&chatv1.ChatEvent{
+		h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_Presence{
 				Presence: &chatv1.UserPresence{
 					UserId:     userID,
@@ -326,7 +394,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		if uid == "" || uid == userID {
 			continue
 		}
-		h.hub.SendToUser(userID, &chatv1.ChatEvent{
+		h.bridge.PublishToUsers(ctx, []string{userID}, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_Presence{
 				Presence: &chatv1.UserPresence{
 					UserId:     uid,
@@ -350,22 +418,26 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 			// Broadcast typing indicator to conversation participants
 			participants, err := h.repo.GetConversationParticipants(ctx, e.Typing.ConversationId)
 			if err == nil {
+				var recipientIDs []string
 				for _, participantID := range participants {
 					if participantID != userID {
-						h.hub.SendToUser(participantID, event)
+						recipientIDs = append(recipientIDs, participantID)
 					}
 				}
+				h.bridge.PublishToUsers(ctx, recipientIDs, event)
 			}
 		case *chatv1.ChatEvent_MessageRead:
 			// Handle read receipt - already handled by MarkAsRead endpoint
 			// Just broadcast to conversation participants
 			participants, err := h.repo.GetConversationParticipants(ctx, e.MessageRead.ConversationId)
 			if err == nil {
+				var recipientIDs []string
 				for _, participantID := range participants {
 					if participantID != userID {
-						h.hub.SendToUser(participantID, event)
+						recipientIDs = append(recipientIDs, participantID)
 					}
 				}
+				h.bridge.PublishToUsers(ctx, recipientIDs, event)
 			}
 		default:
 			// Other events
@@ -396,7 +468,10 @@ func (h *ChatHandler) ConfirmMediaUpload(ctx context.Context, req *connect.Reque
 }
 
 func (h *ChatHandler) GetUnreadCounts(ctx context.Context, req *connect.Request[chatv1.GetUnreadCountsRequest]) (*connect.Response[chatv1.GetUnreadCountsResponse], error) {
-	userID := getUserIDFromRequest(req)
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	counts, err := h.service.GetUnreadCounts(ctx, userID)
 	if err != nil {
 		return nil, err

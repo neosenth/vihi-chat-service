@@ -70,6 +70,10 @@ See [.env.example](.env.example). Key variables:
 - `GET /health` - Health check
 - `GET /ready` - Readiness check (Redis ping)
 
+## Scaling (multi-instance)
+
+**Redis Pub/Sub** is used for the streaming hub so that realtime events (new messages, presence, typing, read receipts) are delivered to clients on any replica. All instances subscribe to the same Redis channel (`REDIS_KEY_PREFIX:hub:events`); when one replica publishes an event, every replica receives it and forwards to its local hub. **2+ replicas are supported**—run multiple chat-service instances sharing the same Redis for consistent realtime behaviour across instances.
+
 ## Dependencies
 
 - Go 1.25+

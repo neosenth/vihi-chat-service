@@ -56,6 +56,7 @@ type RedisConfig struct {
 	SentinelPassword string
 	DB               int
 	KeyPrefix        string
+	HubChannel       string // Pub/Sub channel for hub events; if empty, set to KeyPrefix+":hub:events"
 }
 
 // S3Config holds S3/MinIO-related configuration
@@ -116,6 +117,7 @@ func Load() (*Config, error) {
 			SentinelPassword: getEnv("REDIS_SENTINEL_PASSWORD", ""),
 			DB:               getEnvInt("REDIS_DB", 0),
 			KeyPrefix:        getEnv("REDIS_KEY_PREFIX", "chat-service"),
+			HubChannel:       getEnv("REDIS_HUB_CHANNEL", ""),
 		},
 		S3: S3Config{
 			Endpoint:        getEnv("S3_ENDPOINT", "localhost:9000"),
@@ -142,6 +144,10 @@ func Load() (*Config, error) {
 			URL:     getEnv("USER_SERVICE_URL", "http://localhost:8001"),
 			Timeout: getEnvDuration("USER_SERVICE_TIMEOUT", 5*time.Second),
 		},
+	}
+
+	if cfg.Redis.HubChannel == "" {
+		cfg.Redis.HubChannel = cfg.Redis.KeyPrefix + ":hub:events"
 	}
 
 	// Validate required configuration

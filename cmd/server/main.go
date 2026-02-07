@@ -21,6 +21,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
 	"git.xsenth.com/neosenth/vihi-chat-service/pkg/kafka"
 	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
 
@@ -133,8 +134,16 @@ func main() {
 		}
 	}
 
+	// Hub and Redis Pub/Sub bridge for multi-replica streaming
+	hub := streaming.NewHub()
+	hubBridge := streaming.NewHubBridge(redisClient, hub, cfg.Redis.HubChannel)
+	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
+	defer bridgeCancel()
+	go hubBridge.Run(bridgeCtx)
+	logger.Info("Hub bridge started", "channel", cfg.Redis.HubChannel)
+
 	// Initialize handler
-	chatHandler := handler.NewChatHandler(cfg, repo, chatService, chatPublisher)
+	chatHandler := handler.NewChatHandler(cfg, repo, chatService, chatPublisher, hub, hubBridge)
 
 	// Create interceptors
 	interceptors := connect.WithInterceptors(

@@ -13,7 +13,7 @@ import (
 // UserIDContextKey is the context key for user ID
 type UserIDContextKey struct{}
 
-// Headers set by the gateway after JWT validation
+// Headers set by the gateway after JWT validation (see docs/GATEWAY_INTEGRATION_GUIDE.md)
 const (
 	HeaderUserID        = "X-User-ID"
 	HeaderAuthenticated = "X-Authenticated"
@@ -24,50 +24,73 @@ const (
 	HeaderServiceName = "X-Service-Name" // Name of the calling service
 )
 
-// AuthInterceptor creates a Connect interceptor for authentication
-// It extracts the user ID from the X-User-ID header and adds it to the context
-// Also supports internal RPCs (service-to-service only)
-func NewAuthInterceptor(cfg *config.Config) connect.UnaryInterceptorFunc {
-	return func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			procedure := req.Spec().Procedure
+// errAuthRequired is returned when X-User-ID or X-Authenticated is missing (gateway-only model)
+var errAuthRequired = errors.New("authentication required")
 
-			// Check if this is an internal-only endpoint (service-to-service only)
-			if cfg.Service.InternalEndpoints[procedure] {
-				// Internal endpoint - validate service header
-				serviceName := req.Header().Get(HeaderServiceName)
-				if serviceName == "" {
-					return nil, connect.NewError(
-						connect.CodePermissionDenied,
-						errors.New("internal endpoint - service header required"),
-					)
-				}
+// AuthInterceptor implements connect.Interceptor. Chat service is always called via the gateway;
+// it does not validate JWT. It requires X-User-ID and X-Authenticated: true for all protected RPCs.
+// No fallbacks; missing headers return 401.
+type AuthInterceptor struct {
+	cfg *config.Config
+}
 
-				// Block if request has gateway auth headers (means it came via gateway routing)
-				// Gateway auth headers indicate the request was routed through the gateway
-				// Internal endpoints should only be accessible via direct service-to-service calls
-				userID := req.Header().Get(HeaderUserID)
-				authenticated := req.Header().Get(HeaderAuthenticated)
-				if userID != "" || authenticated != "" {
-					return nil, connect.NewError(
-						connect.CodePermissionDenied,
-						errors.New("internal endpoint - cannot be accessed via gateway"),
-					)
-				}
+// NewAuthInterceptor returns an interceptor that enforces gateway-set auth headers.
+func NewAuthInterceptor(cfg *config.Config) *AuthInterceptor {
+	return &AuthInterceptor{cfg: cfg}
+}
 
-				// Internal endpoint - skip user authentication
-				// Service-to-service calls don't need user context
-				return next(ctx, req)
-			}
+// WrapUnary enforces X-User-ID and X-Authenticated for protected unary RPCs.
+func (i *AuthInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		procedure := req.Spec().Procedure
 
-			// All other endpoints require user authentication via gateway
-			// Extract user ID from header
-			userID := req.Header().Get(HeaderUserID)
-			if userID != "" {
-				ctx = context.WithValue(ctx, UserIDContextKey{}, userID)
-			}
-			return next(ctx, req)
+		if i.cfg.Service.InternalEndpoints[procedure] {
+			return i.handleInternalUnary(ctx, req, next)
 		}
+		return i.handleProtectedUnary(ctx, req, next)
+	}
+}
+
+func (i *AuthInterceptor) handleInternalUnary(ctx context.Context, req connect.AnyRequest, next connect.UnaryFunc) (connect.AnyResponse, error) {
+	serviceName := req.Header().Get(HeaderServiceName)
+	if serviceName == "" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("internal endpoint - service header required"))
+	}
+	if req.Header().Get(HeaderUserID) != "" || req.Header().Get(HeaderAuthenticated) != "" {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("internal endpoint - cannot be accessed via gateway"))
+	}
+	return next(ctx, req)
+}
+
+func (i *AuthInterceptor) handleProtectedUnary(ctx context.Context, req connect.AnyRequest, next connect.UnaryFunc) (connect.AnyResponse, error) {
+	userID := req.Header().Get(HeaderUserID)
+	if userID == "" {
+		return nil, connect.NewError(connect.CodeUnauthenticated, errAuthRequired)
+	}
+	if req.Header().Get(HeaderAuthenticated) != "true" {
+		return nil, connect.NewError(connect.CodeUnauthenticated, errAuthRequired)
+	}
+	ctx = context.WithValue(ctx, UserIDContextKey{}, userID)
+	return next(ctx, req)
+}
+
+// WrapStreamingClient is a no-op for server interceptors.
+func (i *AuthInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+// WrapStreamingHandler enforces X-User-ID and X-Authenticated for MessageStream before registering the client.
+func (i *AuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		userID := conn.RequestHeader().Get(HeaderUserID)
+		if userID == "" {
+			return connect.NewError(connect.CodeUnauthenticated, errAuthRequired)
+		}
+		if conn.RequestHeader().Get(HeaderAuthenticated) != "true" {
+			return connect.NewError(connect.CodeUnauthenticated, errAuthRequired)
+		}
+		ctx = context.WithValue(ctx, UserIDContextKey{}, userID)
+		return next(ctx, conn)
 	}
 }
 
@@ -80,21 +103,12 @@ func GetUserIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// GetUserIDFromContextRequired extracts the user ID from the context
-// Returns an error if not found or invalid UUID
+// GetUserIDFromContextRequired extracts the user ID from the context.
+// Returns uuid.Nil and nil if not found; returns parse error for invalid UUID.
 func GetUserIDFromContextRequired(ctx context.Context) (uuid.UUID, error) {
 	userIDStr := GetUserIDFromContext(ctx)
 	if userIDStr == "" {
-		return uuid.Nil, nil // Allow empty for now, handler can decide
+		return uuid.Nil, nil
 	}
 	return uuid.Parse(userIDStr)
-}
-
-// StreamingAuthInterceptor creates a streaming interceptor that extracts user ID from headers
-func NewStreamingAuthInterceptor() connect.Interceptor {
-	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
-		// For streaming, the auth is handled via request headers in the handler itself
-		// This interceptor is only for unary calls
-		return next
-	})
 }

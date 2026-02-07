@@ -13,11 +13,13 @@ import (
 	"git.xsenth.com/neosenth/vihi-gen-go/user/v1/userv1connect"
 )
 
-// UserClient handles communication with the User Service
+// UserClient handles communication with the User Service.
+// GetUser/GetUsersBatch use InternalUserService (service-to-service). GetUserByUsername/SearchUsers use public UserService.
 type UserClient struct {
-	client      userv1connect.UserServiceClient
-	config      UserClientConfig
-	serviceName string // Name of this service for service-to-service calls
+	internalClient userv1connect.InternalUserServiceClient
+	publicClient   userv1connect.UserServiceClient
+	config         UserClientConfig
+	serviceName    string
 }
 
 // UserClientConfig holds configuration for the user client
@@ -38,20 +40,24 @@ type UserInfo struct {
 	Verified  bool
 }
 
-// NewUserClient creates a new User Service client
+// NewUserClient creates a new User Service client.
+// GetUser uses InternalUserService so service-to-service calls succeed without user JWT.
 func NewUserClient(cfg UserClientConfig) *UserClient {
 	httpClient := &http.Client{
 		Timeout: cfg.Timeout,
 	}
 
-	client := userv1connect.NewUserServiceClient(
-		httpClient,
-		cfg.BaseURL,
-		connect.WithGRPC(),
-	)
-
 	return &UserClient{
-		client:      client,
+		internalClient: userv1connect.NewInternalUserServiceClient(
+			httpClient,
+			cfg.BaseURL,
+			connect.WithGRPC(),
+		),
+		publicClient: userv1connect.NewUserServiceClient(
+			httpClient,
+			cfg.BaseURL,
+			connect.WithGRPC(),
+		),
 		config:      cfg,
 		serviceName: cfg.ServiceName,
 	}
@@ -66,7 +72,7 @@ func (c *UserClient) GetUser(ctx context.Context, userID string) (*UserInfo, err
 	// Add service header for internal endpoint access
 	req.Header().Set("X-Service-Name", c.serviceName)
 
-	resp, err := c.client.GetUser(ctx, req)
+	resp, err := c.internalClient.GetUser(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
@@ -84,7 +90,7 @@ func (c *UserClient) GetUserByUsername(ctx context.Context, username string) (*U
 		Username: username,
 	})
 
-	resp, err := c.client.GetUserByUsername(ctx, req)
+	resp, err := c.publicClient.GetUserByUsername(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get user by username: %w", err)
 	}
@@ -106,7 +112,7 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 		},
 	})
 
-	resp, err := c.client.SearchUsers(ctx, req)
+	resp, err := c.publicClient.SearchUsers(ctx, req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to search users: %w", err)
 	}

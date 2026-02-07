@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog/log"
 )
 
 type ChatRepository struct {
@@ -168,10 +169,13 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 			}
 		}
 
-		// Fetch users in batch
+		// Fetch users in batch (InternalUserService - no user JWT required)
 		users, _ := r.userClient.GetUsersBatch(ctx, uniqueParticipantIDs)
 		for _, user := range users {
 			participantMap[user.ID] = user
+		}
+		if len(users) < len(uniqueParticipantIDs) {
+			log.Debug().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
 		}
 	}
 
@@ -191,6 +195,9 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		if err := json.Unmarshal(cd.participantsJSON, &participantsData); err == nil {
 			conv.Participants = make([]*chatv1.Participant, 0)
 			for _, p := range participantsData {
+				if p.UserID == "" {
+					continue // never return a participant with empty user_id
+				}
 				if p.UserID != userID {
 					participant := &chatv1.Participant{
 						UserId: p.UserID,
@@ -356,6 +363,9 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	// Build participants list
 	conv.Participants = make([]*chatv1.Participant, 0)
 	for _, p := range participantsData {
+		if p.UserID == "" {
+			continue // never return a participant with empty user_id
+		}
 		if p.UserID != currentUserID {
 			participant := &chatv1.Participant{
 				UserId: p.UserID,

@@ -174,8 +174,9 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		for _, user := range users {
 			participantMap[user.ID] = user
 		}
+		log.Info().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch result")
 		if len(users) < len(uniqueParticipantIDs) {
-			log.Debug().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
+			log.Warn().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
 		}
 	}
 
@@ -220,6 +221,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 						participant.Username = p.UserID
 					}
 
+					log.Info().Str("conversation_id", conv.Id).Str("participant_user_id", participant.UserId).Str("username", participant.Username).Str("source", participantMapBool(participantMap, p.UserID)).Msg("GetConversations: participant built")
 					conv.Participants = append(conv.Participants, participant)
 				}
 			}
@@ -231,6 +233,13 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	}
 
 	return conversations, hasNext, nil
+}
+
+func participantMapBool(m map[string]*client.UserInfo, id string) string {
+	if _, ok := m[id]; ok {
+		return "user_service"
+	}
+	return "db_fallback"
 }
 
 func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string) (*chatv1.Conversation, bool, error) {

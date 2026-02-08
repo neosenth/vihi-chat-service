@@ -119,6 +119,7 @@ const (
 	MediaTypeVideo    MediaType = "videos"
 	MediaTypeDocument MediaType = "documents"
 	MediaTypeAudio    MediaType = "audio"
+	MediaTypeThumbnail MediaType = "thumbnails"
 )
 
 // Optimal directory structure (shared bucket, chat prefix):
@@ -132,7 +133,7 @@ const (
 func (c *Client) GenerateMediaUploadURL(ctx context.Context, filename, contentType string) (*PresignedUploadResult, error) {
 	uploadID := uuid.New().String()
 	ext := getExtension(filename, contentType)
-	mediaType := getMediaType(contentType)
+	mediaType := getMediaType(filename, contentType)
 
 	// Optimal path: chat/{type}/{year}/{month}/{uploadId}.{ext}
 	now := time.Now()
@@ -268,11 +269,19 @@ func (c *Client) GetMediaBucket() string {
 	return c.mediaBucket
 }
 
-// getMediaType determines the media type from content type
-func getMediaType(contentType string) MediaType {
-	switch {
-	case strings.HasPrefix(contentType, "image/"):
+// getMediaType determines the media type from filename/content type.
+// Thumbnails are uploaded as images but stored under chat/thumbnails.
+func getMediaType(filename, contentType string) MediaType {
+	name := strings.ToLower(strings.TrimSpace(filename))
+	if strings.HasPrefix(contentType, "image/") {
+		if strings.HasPrefix(name, "thumb_") ||
+			strings.Contains(name, ".thumb.") ||
+			strings.Contains(name, "_thumb.") {
+			return MediaTypeThumbnail
+		}
 		return MediaTypeImage
+	}
+	switch {
 	case strings.HasPrefix(contentType, "video/"):
 		return MediaTypeVideo
 	case strings.HasPrefix(contentType, "audio/"):

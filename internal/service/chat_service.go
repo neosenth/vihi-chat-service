@@ -148,7 +148,9 @@ func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, userID, uploadID
 	mediaURL := svc.GetCDNURL(s3Key, "")
 
 	var thumbnailURL string
-	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE || msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO {
+	// Only images can safely use the original media as a thumbnail.
+	// For videos, thumbnail is expected to be generated/uploaded separately by the client.
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE {
 		thumbnailURL = mediaURL
 	}
 

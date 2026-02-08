@@ -121,13 +121,12 @@ const (
 	MediaTypeAudio    MediaType = "audio"
 )
 
-// Optimal directory structure:
-// chat-media/
-//   images/{year}/{month}/{uploadId}.{ext}
-//   videos/{year}/{month}/{uploadId}.{ext}
-//   documents/{year}/{month}/{uploadId}.{ext}
-//   audio/{year}/{month}/{uploadId}.{ext}
-//   thumbnails/{year}/{month}/{uploadId}.{ext}
+// Optimal directory structure (shared bucket, chat prefix):
+//   chat/images/{year}/{month}/{uploadId}.{ext}
+//   chat/videos/{year}/{month}/{uploadId}.{ext}
+//   chat/documents/{year}/{month}/{uploadId}.{ext}
+//   chat/audio/{year}/{month}/{uploadId}.{ext}
+//   chat/thumbnails/{year}/{month}/{uploadId}.{ext}
 
 // GenerateMediaUploadURL generates a presigned URL for uploading media
 func (c *Client) GenerateMediaUploadURL(ctx context.Context, filename, contentType string) (*PresignedUploadResult, error) {
@@ -135,9 +134,9 @@ func (c *Client) GenerateMediaUploadURL(ctx context.Context, filename, contentTy
 	ext := getExtension(filename, contentType)
 	mediaType := getMediaType(contentType)
 
-	// Optimal path: {type}/{year}/{month}/{uploadId}.{ext}
+	// Optimal path: chat/{type}/{year}/{month}/{uploadId}.{ext}
 	now := time.Now()
-	s3Key := fmt.Sprintf("%s/%d/%02d/%s%s", mediaType, now.Year(), now.Month(), uploadID, ext)
+	s3Key := fmt.Sprintf("chat/%s/%d/%02d/%s%s", mediaType, now.Year(), now.Month(), uploadID, ext)
 
 	result, err := c.generateSingleUpload(ctx, c.mediaBucket, s3Key, contentType)
 	if err != nil {
@@ -255,7 +254,13 @@ func (c *Client) GetPublicURL(bucket, objectKey string) string {
 	if c.useSSL {
 		scheme = "https"
 	}
-	return fmt.Sprintf("%s://%s/%s/%s", scheme, c.endpoint, bucket, objectKey)
+	base := strings.TrimRight(c.endpoint, "/")
+	// If endpoint already includes scheme (e.g. Cloudflare R2: https://<account>.r2.cloudflarestorage.com),
+	// do NOT prepend scheme again.
+	if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = fmt.Sprintf("%s://%s", scheme, base)
+	}
+	return fmt.Sprintf("%s/%s/%s", base, bucket, strings.TrimLeft(objectKey, "/"))
 }
 
 // GetMediaBucket returns the media bucket name

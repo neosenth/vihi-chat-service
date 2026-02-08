@@ -3,6 +3,8 @@ package v1
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,15 +131,40 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		msgType = chatv1.MessageType_MESSAGE_TYPE_TEXT
 	}
 
+	// Security/perf: cap content length server-side (DB column is TEXT).
+	// Keep aligned with Flutter maxMessageContentLength (4000) unless changed intentionally.
+	const maxContentLen = 4000
+	content := req.Msg.GetContent()
+	if len(content) > maxContentLen {
+		content = content[:maxContentLen]
+	}
+
+	// Defensive normalization: avoid storing obviously broken double-scheme URLs.
+	normalizeDoubleScheme := func(u string) string {
+		if strings.HasPrefix(u, "https://https://") {
+			return "https://" + strings.TrimPrefix(u, "https://https://")
+		}
+		if strings.HasPrefix(u, "http://http://") {
+			return "http://" + strings.TrimPrefix(u, "http://http://")
+		}
+		return u
+	}
+	const maxURLLen = 2048
+	mediaURL := normalizeDoubleScheme(req.Msg.GetMediaUrl())
+	thumbURL := normalizeDoubleScheme(req.Msg.GetMediaThumbnailUrl())
+	if len(mediaURL) > maxURLLen || len(thumbURL) > maxURLLen {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("media URL too long"))
+	}
+
 	now := time.Now().UnixMilli()
 	msg := &chatv1.Message{
 		Id:                uuid.New().String(),
 		ConversationId:    req.Msg.GetConversationId(),
 		SenderId:          userID,
-		Content:           req.Msg.GetContent(),
+		Content:           content,
 		MessageType:       msgType,
-		MediaUrl:          req.Msg.GetMediaUrl(),
-		MediaThumbnailUrl: req.Msg.GetMediaThumbnailUrl(),
+		MediaUrl:          mediaURL,
+		MediaThumbnailUrl: thumbURL,
 		MediaMetadata:     req.Msg.GetMediaMetadata(),
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -234,10 +261,18 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 		HasNext:     hasNext,
 		HasPrevious: paginationReq.GetPage() > 1,
 	}
-	return connect.NewResponse(&chatv1.GetMessagesResponse{
+	resp := connect.NewResponse(&chatv1.GetMessagesResponse{
 		Messages:   messages,
 		Pagination: paginationResp,
-	}), nil
+	})
+	// ALWAYS TOKEN: issue media token cookie for CDN access (same pattern as video-service).
+	token, tokErr := h.service.GenerateMediaToken()
+	if tokErr != nil {
+		return nil, tokErr
+	}
+	cookie := fmt.Sprintf("vihi_media_token=%s; Path=/; Max-Age=21600; Secure; SameSite=None", token)
+	resp.Header().Set("Set-Cookie", cookie)
+	return resp, nil
 }
 
 func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv1.MarkAsReadRequest]) (*connect.Response[chatv1.MarkAsReadResponse], error) {
@@ -448,25 +483,46 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 }
 
 func (h *ChatHandler) InitiateMediaUpload(ctx context.Context, req *connect.Request[chatv1.InitiateMediaUploadRequest]) (*connect.Response[chatv1.InitiateMediaUploadResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	response, err := h.service.InitiateMediaUpload(
 		ctx,
+		userID,
 		req.Msg.GetFilename(),
 		req.Msg.GetFileSize(),
 		req.Msg.GetContentType(),
 		req.Msg.GetMessageType(),
 	)
 	if err != nil {
+		// Return InvalidArgument for validation errors (size, content type)
+		if strings.Contains(err.Error(), "file size") || strings.Contains(err.Error(), "content type") || strings.Contains(err.Error(), "must be positive") {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
 		return nil, err
 	}
 	return connect.NewResponse(response), nil
 }
 
 func (h *ChatHandler) ConfirmMediaUpload(ctx context.Context, req *connect.Request[chatv1.ConfirmMediaUploadRequest]) (*connect.Response[chatv1.ConfirmMediaUploadResponse], error) {
-	response, err := h.service.ConfirmMediaUpload(ctx, req.Msg.GetUploadId(), req.Msg.GetEtag())
+	userID, err := userIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(response), nil
+	response, err := h.service.ConfirmMediaUpload(ctx, userID, req.Msg.GetUploadId(), req.Msg.GetEtag())
+	if err != nil {
+		return nil, err
+	}
+	resp := connect.NewResponse(response)
+	// ALWAYS TOKEN: refresh token cookie during upload flow too.
+	token, tokErr := h.service.GenerateMediaToken()
+	if tokErr != nil {
+		return nil, tokErr
+	}
+	cookie := fmt.Sprintf("vihi_media_token=%s; Path=/; Max-Age=21600; Secure; SameSite=None", token)
+	resp.Header().Set("Set-Cookie", cookie)
+	return resp, nil
 }
 
 func (h *ChatHandler) GetUnreadCounts(ctx context.Context, req *connect.Request[chatv1.GetUnreadCountsRequest]) (*connect.Response[chatv1.GetUnreadCountsResponse], error) {

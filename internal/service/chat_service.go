@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
@@ -16,14 +17,27 @@ import (
 // uploadSessionTTL is how long upload session metadata is kept in Redis (align with presigned URL expiry).
 const uploadSessionTTL = 24 * time.Hour
 
+// Max media file size for chat uploads (100 MB).
+const maxMediaFileSize = 100 * 1024 * 1024
+
+// allowedMediaContentTypes is a allowlist for InitiateMediaUpload.
+var allowedMediaContentTypes = map[string]bool{
+	"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true, "image/heic": true,
+	"video/mp4": true, "video/quicktime": true, "video/webm": true, "video/x-msvideo": true,
+	"application/pdf":    true,
+	"application/msword": true,
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": true,
+}
+
 // UploadSession stores temporary upload info (stored in Redis)
 type UploadSession struct {
-	UploadID    string         `json:"upload_id"`
-	Filename    string         `json:"filename"`
-	ContentType string         `json:"content_type"`
+	UploadID    string             `json:"upload_id"`
+	UserID      string             `json:"user_id"`
+	Filename    string             `json:"filename"`
+	ContentType string             `json:"content_type"`
 	MessageType chatv1.MessageType `json:"message_type"`
-	S3Key       string         `json:"s3_key"`
-	CreatedAt   time.Time      `json:"created_at"`
+	S3Key       string             `json:"s3_key"`
+	CreatedAt   time.Time          `json:"created_at"`
 }
 
 // ChatService handles chat business logic
@@ -57,7 +71,20 @@ func (svc *ChatService) uploadSessionKey(uploadID string) string {
 }
 
 // InitiateMediaUpload creates a presigned URL for media upload
-func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string, fileSize int64, contentType string, msgType chatv1.MessageType) (*chatv1.InitiateMediaUploadResponse, error) {
+func (svc *ChatService) InitiateMediaUpload(ctx context.Context, userID string, filename string, fileSize int64, contentType string, msgType chatv1.MessageType) (*chatv1.InitiateMediaUploadResponse, error) {
+	if fileSize <= 0 {
+		return nil, fmt.Errorf("file size must be positive")
+	}
+	if fileSize > maxMediaFileSize {
+		return nil, fmt.Errorf("file size exceeds maximum allowed (%d MB)", maxMediaFileSize/(1024*1024))
+	}
+	contentType = strings.TrimSpace(strings.Split(contentType, ";")[0]) // strip charset etc.
+	allowed := allowedMediaContentTypes[contentType] ||
+		strings.HasPrefix(contentType, "image/") ||
+		strings.HasPrefix(contentType, "video/")
+	if !allowed {
+		return nil, fmt.Errorf("content type not allowed: %s", contentType)
+	}
 	result, err := svc.s3Client.GenerateMediaUploadURL(ctx, filename, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate presigned URL: %w", err)
@@ -66,6 +93,7 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string
 	// Store upload session in Redis for later confirmation (survives restarts and works across replicas)
 	session := &UploadSession{
 		UploadID:    result.UploadID,
+		UserID:      userID,
 		Filename:    filename,
 		ContentType: contentType,
 		MessageType: msgType,
@@ -90,7 +118,7 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, filename string
 }
 
 // ConfirmMediaUpload validates and confirms a media upload
-func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag string) (*chatv1.ConfirmMediaUploadResponse, error) {
+func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, userID, uploadID, etag string) (*chatv1.ConfirmMediaUploadResponse, error) {
 	key := svc.uploadSessionKey(uploadID)
 	data, err := svc.redis.Get(ctx, key).Bytes()
 	if err == redis.Nil {
@@ -104,6 +132,9 @@ func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag s
 	if err := json.Unmarshal(data, &session); err != nil {
 		return nil, fmt.Errorf("decode upload session: %w", err)
 	}
+	if session.UserID != "" && userID != "" && session.UserID != userID {
+		return nil, fmt.Errorf("upload session does not belong to user")
+	}
 
 	s3Key := session.S3Key
 	contentType := session.ContentType
@@ -113,8 +144,8 @@ func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, uploadID, etag s
 	// Verify object exists in S3
 	_, _ = svc.s3Client.HeadObject(ctx, svc.s3Client.GetMediaBucket(), s3Key)
 
-	// Build public URL for media access
-	mediaURL := svc.s3Client.GetPublicURL(svc.s3Client.GetMediaBucket(), s3Key)
+	// Build CDN URL for media access (R2 S3 API endpoint is not publicly fetchable).
+	mediaURL := svc.GetCDNURL(s3Key, "")
 
 	var thumbnailURL string
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE || msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO {

@@ -24,7 +24,7 @@ type Config struct {
 
 // KafkaConfig holds Kafka configuration for publishing chat events
 type KafkaConfig struct {
-	Brokers        []string
+	Brokers         []string
 	TopicChatEvents string
 }
 
@@ -73,11 +73,13 @@ type S3Config struct {
 
 // ServiceConfig holds service-specific configuration
 type ServiceConfig struct {
-	MaxMediaSize    int64
-	DefaultPageSize int
-	MaxPageSize     int
-	ServiceName     string           // Name of this service
-	InternalEndpoints map[string]bool  // Service-to-service only RPCs
+	MaxMediaSize      int64
+	DefaultPageSize   int
+	MaxPageSize       int
+	ServiceName       string          // Name of this service
+	InternalEndpoints map[string]bool // Service-to-service only RPCs
+	MediaAuthSecret   string          // Secret for signing media tokens (ALWAYS TOKEN)
+	MediaCDNDomain    string          // Domain for media CDN (e.g. media.vihi.neosenth.com)
 }
 
 // UserServiceConfig holds user service client configuration
@@ -130,15 +132,17 @@ func Load() (*Config, error) {
 			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
 		},
 		Kafka: KafkaConfig{
-			Brokers:          getEnvSlice("KAFKA_BROKERS", []string{"localhost:9092"}),
-			TopicChatEvents:  getEnv("KAFKA_TOPIC_CHAT_EVENTS", "vihi.chat.events.v1"),
+			Brokers:         getEnvSlice("KAFKA_BROKERS", []string{"localhost:9092"}),
+			TopicChatEvents: getEnv("KAFKA_TOPIC_CHAT_EVENTS", "vihi.chat.events.v1"),
 		},
 		Service: ServiceConfig{
-			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
-			DefaultPageSize: getEnvInt("DEFAULT_PAGE_SIZE", 20),
-			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
-			ServiceName:     getEnv("SERVICE_NAME", "chat-service"),
+			MaxMediaSize:      getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
+			DefaultPageSize:   getEnvInt("DEFAULT_PAGE_SIZE", 20),
+			MaxPageSize:       getEnvInt("MAX_PAGE_SIZE", 100),
+			ServiceName:       getEnv("SERVICE_NAME", "chat-service"),
 			InternalEndpoints: make(map[string]bool),
+			MediaAuthSecret:   getEnv("MEDIA_CDN_AUTH_SECRET", ""),
+			MediaCDNDomain:    getEnv("MEDIA_CDN_DOMAIN", ""),
 		},
 		UserService: UserServiceConfig{
 			URL:     getEnv("USER_SERVICE_URL", "http://localhost:8001"),
@@ -204,6 +208,13 @@ func (c *Config) validate() error {
 	}
 	if c.Service.MaxPageSize < c.Service.DefaultPageSize {
 		return fmt.Errorf("MAX_PAGE_SIZE must be >= DEFAULT_PAGE_SIZE")
+	}
+	// Media CDN auth (ALWAYS TOKEN)
+	if c.Service.MediaAuthSecret == "" {
+		return fmt.Errorf("MEDIA_CDN_AUTH_SECRET is required")
+	}
+	if c.Service.MediaCDNDomain == "" {
+		return fmt.Errorf("MEDIA_CDN_DOMAIN is required")
 	}
 
 	// User Service Configuration

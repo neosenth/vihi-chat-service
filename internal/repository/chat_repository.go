@@ -19,8 +19,8 @@ import (
 )
 
 type ChatRepository struct {
-	db        *pgxpool.Pool
-	cfg       *config.Config
+	db         *pgxpool.Pool
+	cfg        *config.Config
 	userClient *client.UserClient
 }
 
@@ -31,8 +31,8 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	}
 
 	return &ChatRepository{
-		db:        db,
-		cfg:       cfg,
+		db:         db,
+		cfg:        cfg,
 		userClient: userClient,
 	}
 }
@@ -71,9 +71,17 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
         LIMIT $2 OFFSET $3
     `
 
+	if pagination == nil {
+		pagination = &commonv1.PaginationRequest{Page: 1, PageSize: 20}
+	}
 	limit := pagination.GetPageSize()
 	if limit <= 0 {
 		limit = 20 // default page size
+	}
+	// Performance hard cap to prevent abusive page sizes.
+	const maxConversationsPageSize = 100
+	if limit > maxConversationsPageSize {
+		limit = maxConversationsPageSize
 	}
 	offset := (pagination.GetPage() - 1) * limit
 	if offset < 0 {
@@ -87,7 +95,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	defer rows.Close()
 
 	type convData struct {
-		conv            chatv1.Conversation
+		conv             chatv1.Conversation
 		participantsJSON []byte
 	}
 
@@ -152,7 +160,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		}
 
 		convsData = append(convsData, convData{
-			conv:            conv,
+			conv:             conv,
 			participantsJSON: participantsJSON,
 		})
 	}
@@ -291,7 +299,7 @@ func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, ot
 	} else {
 		userUsername = userInfo.Username
 	}
-	
+
 	otherUserInfo, err := r.userClient.GetUser(ctx, otherUserID)
 	if err != nil {
 		otherUsername = otherUserID // Fallback to user ID if not found
@@ -455,9 +463,17 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
         LIMIT $2 OFFSET $3
     `
 
+	if pagination == nil {
+		pagination = &commonv1.PaginationRequest{Page: 1, PageSize: 50}
+	}
 	limit := pagination.GetPageSize()
 	if limit <= 0 {
 		limit = 50 // default page size for messages
+	}
+	// Performance hard cap to prevent abusive page sizes.
+	const maxMessagesPageSize = 100
+	if limit > maxMessagesPageSize {
+		limit = maxMessagesPageSize
 	}
 	offset := (pagination.GetPage() - 1) * limit
 	if offset < 0 {

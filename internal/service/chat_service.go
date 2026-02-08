@@ -164,10 +164,20 @@ func (svc *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map
 			pipe.HSet(ctx, cacheKey, convID, count)
 		}
 		pipe.Expire(ctx, cacheKey, 5*time.Minute)
-		pipe.Exec(ctx)
+		if _, err := pipe.Exec(ctx); err != nil {
+			// Cache write failed; return fresh counts but don't fail the request
+			return counts, nil
+		}
 	}
 
 	return counts, nil
+}
+
+// InvalidateUnreadCounts removes the cached unread counts for a user so the next GetUnreadCounts refetches from DB.
+// Call this after MarkAsRead (and any other path that changes read state) so clients see updated counts.
+func (svc *ChatService) InvalidateUnreadCounts(ctx context.Context, userID string) error {
+	cacheKey := fmt.Sprintf("%s:unread_counts:%s", svc.cfg.Redis.KeyPrefix, userID)
+	return svc.redis.Del(ctx, cacheKey).Err()
 }
 
 // SetUserOnlineStatus caches user online status in Redis

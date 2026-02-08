@@ -96,9 +96,14 @@ func (h *ChatHandler) DeleteConversation(ctx context.Context, req *connect.Reque
 	if err != nil {
 		return nil, err
 	}
-	err = h.repo.DeleteConversation(ctx, req.Msg.GetConversationId(), userID)
+	convID := req.Msg.GetConversationId()
+	participants, _ := h.repo.GetConversationParticipants(ctx, convID)
+	err = h.repo.DeleteConversation(ctx, convID, userID)
 	if err != nil {
 		return nil, err
+	}
+	for _, participantID := range participants {
+		_ = h.service.InvalidateUnreadCounts(ctx, participantID)
 	}
 	return connect.NewResponse(&chatv1.DeleteConversationResponse{
 		Success: true,
@@ -194,6 +199,15 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	// Update conversation last message
 	h.repo.UpdateConversationLastMessage(ctx, req.Msg.GetConversationId(), msg)
 
+	// Invalidate unread-count cache for recipients so GetUnreadCounts shows the new message
+	if recipients, _ := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId()); recipients != nil {
+		for _, participantID := range recipients {
+			if participantID != userID {
+				_ = h.service.InvalidateUnreadCounts(ctx, participantID)
+			}
+		}
+	}
+
 	return connect.NewResponse(&chatv1.SendMessageResponse{Message: msg}), nil
 }
 
@@ -242,6 +256,8 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 	if err != nil {
 		return nil, err
 	}
+	// Invalidate unread-count cache so GetUnreadCounts returns fresh data
+	_ = h.service.InvalidateUnreadCounts(ctx, userID)
 
 	// Realtime read receipt: notify conversation participants only (not the reader).
 	// If message_id is empty (mark all), skip realtime event and let clients refresh if needed.
@@ -295,6 +311,15 @@ func (h *ChatHandler) DeleteMessage(ctx context.Context, req *connect.Request[ch
 	err = h.repo.DeleteMessage(ctx, req.Msg.GetMessageId(), userID)
 	if err != nil {
 		return nil, err
+	}
+	// Invalidate unread cache for all participants (deleted message may have been unread)
+	if convID != "" {
+		participants, err := h.repo.GetConversationParticipants(ctx, convID)
+		if err == nil {
+			for _, participantID := range participants {
+				_ = h.service.InvalidateUnreadCounts(ctx, participantID)
+			}
+		}
 	}
 
 	return connect.NewResponse(&chatv1.DeleteMessageResponse{

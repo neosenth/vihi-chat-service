@@ -678,11 +678,26 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 		}
 		count = int(result.RowsAffected())
 	} else {
+		// Mark unread inbound messages up to (and including) the target message's created_at.
+		// This enables efficient scroll/viewport-based read marking without per-message RPCs.
 		result, err := r.db.Exec(ctx, `
+			WITH target AS (
+				SELECT created_at
+				FROM messages
+				WHERE id = $2::uuid AND conversation_id = $1::uuid
+				LIMIT 1
+			)
 			INSERT INTO message_reads (message_id, user_id)
-			VALUES ($1::uuid, $2)
-			ON CONFLICT (message_id, user_id) DO NOTHING
-		`, msgID, userID)
+			SELECT m.id, $3
+			FROM messages m
+			JOIN target t ON true
+			LEFT JOIN message_reads mr ON mr.message_id = m.id AND mr.user_id = $3
+			WHERE m.conversation_id = $1::uuid
+			  AND m.is_deleted = false
+			  AND m.sender_id != $3
+			  AND m.created_at <= t.created_at
+			  AND mr.message_id IS NULL
+		`, convID, msgID, userID)
 		if err != nil {
 			return 0, err
 		}

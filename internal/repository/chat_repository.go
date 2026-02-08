@@ -451,7 +451,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
         WHERE m.conversation_id = $1 AND m.is_deleted = false
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                  m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at
-        ORDER BY m.created_at ASC
+        ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
     `
 

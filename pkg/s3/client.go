@@ -117,7 +117,7 @@ type MediaType string
 const (
 	MediaTypeImage    MediaType = "images"
 	MediaTypeVideo    MediaType = "videos"
-	MediaTypeDocument MediaType = "documents"
+	MediaTypeFile     MediaType = "files"
 	MediaTypeAudio    MediaType = "audio"
 	MediaTypeThumbnail MediaType = "thumbnails"
 )
@@ -125,7 +125,7 @@ const (
 // Optimal directory structure (shared bucket, chat prefix):
 //   chat/images/{year}/{month}/{uploadId}.{ext}
 //   chat/videos/{year}/{month}/{uploadId}.{ext}
-//   chat/documents/{year}/{month}/{uploadId}.{ext}
+//   chat/files/{year}/{month}/{uploadId}.{ext}
 //   chat/audio/{year}/{month}/{uploadId}.{ext}
 //   chat/thumbnails/{year}/{month}/{uploadId}.{ext}
 
@@ -287,7 +287,7 @@ func getMediaType(filename, contentType string) MediaType {
 	case strings.HasPrefix(contentType, "audio/"):
 		return MediaTypeAudio
 	default:
-		return MediaTypeDocument
+		return MediaTypeFile
 	}
 }
 

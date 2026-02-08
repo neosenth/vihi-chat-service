@@ -65,7 +65,7 @@ type S3Config struct {
 	Region          string
 	AccessKeyID     string
 	SecretAccessKey string
-	MediaBucket     string // Single bucket for all chat media (images, videos, documents)
+	MediaBucket     string // Single bucket for all chat media (images, videos, files)
 	UsePathStyle    bool
 	UseSSL          bool
 	UploadExpiry    time.Duration

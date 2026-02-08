@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,13 +21,92 @@ const uploadSessionTTL = 24 * time.Hour
 // Max media file size for chat uploads (100 MB).
 const maxMediaFileSize = 100 * 1024 * 1024
 
+// Optional tighter caps (defense-in-depth).
+const (
+	maxArchiveFileSize  = 25 * 1024 * 1024
+	maxDocumentFileSize = 50 * 1024 * 1024
+)
+
 // allowedMediaContentTypes is a allowlist for InitiateMediaUpload.
 var allowedMediaContentTypes = map[string]bool{
 	"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true, "image/heic": true,
 	"video/mp4": true, "video/quicktime": true, "video/webm": true, "video/x-msvideo": true,
-	"application/pdf":    true,
+	"application/pdf": true,
 	"application/msword": true,
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": true,
+	"application/vnd.ms-excel": true,
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": true,
+	"application/vnd.ms-powerpoint": true,
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": true,
+	"text/plain": true,
+	"text/csv": true,
+	"application/zip": true,
+	"application/x-zip-compressed": true,
+}
+
+func isArchiveContentType(ct string) bool {
+	return ct == "application/zip" || ct == "application/x-zip-compressed"
+}
+
+func isDocumentContentType(ct string) bool {
+	return strings.HasPrefix(ct, "application/") || strings.HasPrefix(ct, "text/")
+}
+
+func allowedExtensionsForContentType(ct string) map[string]bool {
+	switch ct {
+	case "image/jpeg":
+		return map[string]bool{".jpg": true, ".jpeg": true}
+	case "image/png":
+		return map[string]bool{".png": true}
+	case "image/gif":
+		return map[string]bool{".gif": true}
+	case "image/webp":
+		return map[string]bool{".webp": true}
+	case "image/heic":
+		return map[string]bool{".heic": true, ".heif": true}
+	case "video/mp4":
+		return map[string]bool{".mp4": true, ".m4v": true}
+	case "video/quicktime":
+		return map[string]bool{".mov": true}
+	case "video/webm":
+		return map[string]bool{".webm": true}
+	case "video/x-msvideo":
+		return map[string]bool{".avi": true}
+	case "application/pdf":
+		return map[string]bool{".pdf": true}
+	case "application/msword":
+		return map[string]bool{".doc": true}
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return map[string]bool{".docx": true}
+	case "application/vnd.ms-excel":
+		return map[string]bool{".xls": true}
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return map[string]bool{".xlsx": true}
+	case "application/vnd.ms-powerpoint":
+		return map[string]bool{".ppt": true}
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return map[string]bool{".pptx": true}
+	case "text/plain":
+		return map[string]bool{".txt": true}
+	case "text/csv":
+		return map[string]bool{".csv": true}
+	case "application/zip", "application/x-zip-compressed":
+		return map[string]bool{".zip": true}
+	default:
+		return nil
+	}
+}
+
+func validateFilenameExtension(filename, contentType string) error {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	if ext == "" {
+		return fmt.Errorf("filename must have an extension")
+	}
+	allowed := allowedExtensionsForContentType(contentType)
+	if allowed == nil || !allowed[ext] {
+		return fmt.Errorf("file extension %s not allowed for content type %s", ext, contentType)
+	}
+	return nil
 }
 
 // UploadSession stores temporary upload info (stored in Redis)
@@ -75,16 +155,28 @@ func (svc *ChatService) InitiateMediaUpload(ctx context.Context, userID string, 
 	if fileSize <= 0 {
 		return nil, fmt.Errorf("file size must be positive")
 	}
-	if fileSize > maxMediaFileSize {
-		return nil, fmt.Errorf("file size exceeds maximum allowed (%d MB)", maxMediaFileSize/(1024*1024))
-	}
 	contentType = strings.TrimSpace(strings.Split(contentType, ";")[0]) // strip charset etc.
-	allowed := allowedMediaContentTypes[contentType] ||
-		strings.HasPrefix(contentType, "image/") ||
-		strings.HasPrefix(contentType, "video/")
-	if !allowed {
+	if contentType == "image/svg+xml" || strings.HasSuffix(strings.ToLower(filename), ".svg") {
 		return nil, fmt.Errorf("content type not allowed: %s", contentType)
 	}
+	if !allowedMediaContentTypes[contentType] {
+		return nil, fmt.Errorf("content type not allowed: %s", contentType)
+	}
+	if err := validateFilenameExtension(filename, contentType); err != nil {
+		return nil, err
+	}
+
+	// Size caps by category (defense-in-depth).
+	maxSize := int64(maxMediaFileSize)
+	if isArchiveContentType(contentType) {
+		maxSize = int64(maxArchiveFileSize)
+	} else if isDocumentContentType(contentType) {
+		maxSize = int64(maxDocumentFileSize)
+	}
+	if fileSize > maxSize {
+		return nil, fmt.Errorf("file size exceeds maximum allowed (%d MB)", maxSize/(1024*1024))
+	}
+
 	result, err := svc.s3Client.GenerateMediaUploadURL(ctx, filename, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate presigned URL: %w", err)

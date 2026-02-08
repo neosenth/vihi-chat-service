@@ -6,7 +6,7 @@ Real-time chat service for the Vihi platform built with ConnectRPC (gRPC + HTTP/
 
 - **Real-time messaging** with bidirectional streaming (`MessageStream`)
 - **Conversations** - Direct messaging with full CRUD
-- **Media sharing** - Images, videos, documents with S3 presigned uploads
+- **Media sharing** - Images, videos, files with S3 presigned uploads
 - **Read receipts** and unread counts
 - **User presence** - Online/offline status tracking
 - **Typing indicators**

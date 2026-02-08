@@ -14,7 +14,7 @@ type Message struct {
 	MediaThumbnailURL string
 	MediaMetadata     map[string]string
 	Location          *Location
-	Document          *Document
+	File              *File
 	VideoShareID      string
 	ReplyToID         string
 	ReplyTo           *Message
@@ -33,7 +33,7 @@ const (
 	MessageTypeImage       MessageType = "MESSAGE_TYPE_IMAGE"
 	MessageTypeVideo       MessageType = "MESSAGE_TYPE_VIDEO"
 	MessageTypeVideoShare  MessageType = "MESSAGE_TYPE_VIDEO_SHARE"
-	MessageTypeDocument    MessageType = "MESSAGE_TYPE_DOCUMENT"
+	MessageTypeFile        MessageType = "MESSAGE_TYPE_DOCUMENT"
 	MessageTypeLocation    MessageType = "MESSAGE_TYPE_LOCATION"
 )
 
@@ -46,8 +46,8 @@ type Location struct {
 	MapURL    string
 }
 
-// Document represents document metadata
-type Document struct {
+// File represents attachment metadata (pdf/doc/zip/etc.)
+type File struct {
 	Filename     string
 	MimeType     string
 	FileSize     int64

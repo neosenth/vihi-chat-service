@@ -202,14 +202,19 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 			if participantID != userID {
 				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
-					_ = h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
-						MessageID:      msg.Id,
-						ConversationID: msg.ConversationId,
-						SenderID:       userID,
-						RecipientID:    participantID,
-						Content:        contentPreview,
-						Timestamp:      msg.CreatedAt,
-					})
+					// Only publish to Kafka when recipient is offline (notification service will send push).
+					// Fail open: if presence check errors, publish so we don't miss notifications.
+					online, err := h.service.GetUserOnlineStatus(ctx, participantID)
+					if err != nil || !online {
+						_ = h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
+							MessageID:      msg.Id,
+							ConversationID: msg.ConversationId,
+							SenderID:       userID,
+							RecipientID:    participantID,
+							Content:        contentPreview,
+							Timestamp:      msg.CreatedAt,
+						})
+					}
 				}
 			}
 		}

@@ -205,15 +205,25 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 					// Only publish to Kafka when recipient is offline (notification service will send push).
 					// Fail open: if presence check errors, publish so we don't miss notifications.
 					online, err := h.service.GetUserOnlineStatus(ctx, participantID)
+					if err != nil {
+						log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for Kafka decision; publishing (fail open)")
+					}
 					if err != nil || !online {
-						_ = h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
+						if err == nil {
+							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to Kafka for FCM")
+						}
+						if pubErr := h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
 							MessageID:      msg.Id,
 							ConversationID: msg.ConversationId,
 							SenderID:       userID,
 							RecipientID:    participantID,
 							Content:        contentPreview,
 							Timestamp:      msg.CreatedAt,
-						})
+						}); pubErr != nil {
+							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to Kafka (FCM may not be sent)")
+						}
+					} else {
+						log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping Kafka publish for FCM")
 					}
 				}
 			}
@@ -374,8 +384,24 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 	}
 	clientID := uuid.New().String()
 
-	// Update user online status in Redis (database table removed)
+	// Update user online status in Redis (short TTL; refreshed below while stream is active)
 	h.service.SetUserOnlineStatus(ctx, userID, true)
+
+	// Refresh presence periodically so key doesn't expire while stream is active. Stop when stream closes.
+	presenceStop := make(chan struct{})
+	defer close(presenceStop)
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-presenceStop:
+				return
+			case <-ticker.C:
+				_ = h.service.SetUserOnlineStatus(ctx, userID, true)
+			}
+		}
+	}()
 
 	// Broadcast user came online
 	h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{

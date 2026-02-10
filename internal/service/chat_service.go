@@ -305,11 +305,15 @@ func (svc *ChatService) InvalidateUnreadCounts(ctx context.Context, userID strin
 	return svc.redis.Del(ctx, cacheKey).Err()
 }
 
+// Presence key TTL. Short so that if the stream doesn't close when app is backgrounded (OS keeps connection),
+// the key expires and FCM will be sent. Refreshed periodically while MessageStream is active.
+const presenceTTL = 45 * time.Second
+
 // SetUserOnlineStatus caches user online status in Redis
 func (svc *ChatService) SetUserOnlineStatus(ctx context.Context, userID string, isOnline bool) error {
 	key := fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
 	if isOnline {
-		return svc.redis.Set(ctx, key, "online", 5*time.Minute).Err()
+		return svc.redis.Set(ctx, key, "online", presenceTTL).Err()
 	}
 	return svc.redis.Del(ctx, key).Err()
 }

@@ -156,6 +156,17 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("media URL too long"))
 	}
 
+	// Video share: require valid video_share_id (UUID) when type is VIDEO_SHARE
+	videoShareID := strings.TrimSpace(req.Msg.GetVideoShareId())
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE {
+		if videoShareID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("video_share_id required for VIDEO_SHARE message"))
+		}
+		if _, err := uuid.Parse(videoShareID); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("video_share_id must be a valid UUID"))
+		}
+	}
+
 	now := time.Now().UnixMilli()
 	msg := &chatv1.Message{
 		Id:                uuid.New().String(),
@@ -166,6 +177,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		MediaUrl:          mediaURL,
 		MediaThumbnailUrl: thumbURL,
 		MediaMetadata:     req.Msg.GetMediaMetadata(),
+		VideoShareId:      videoShareID,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}

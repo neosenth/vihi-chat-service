@@ -24,8 +24,8 @@ type UserClient struct {
 
 // UserClientConfig holds configuration for the user client
 type UserClientConfig struct {
-	BaseURL    string
-	Timeout    time.Duration
+	BaseURL     string
+	Timeout     time.Duration
 	ServiceName string // Name of this service
 }
 

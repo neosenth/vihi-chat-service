@@ -31,16 +31,16 @@ const (
 var allowedMediaContentTypes = map[string]bool{
 	"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true, "image/heic": true,
 	"video/mp4": true, "video/quicktime": true, "video/webm": true, "video/x-msvideo": true,
-	"application/pdf": true,
+	"application/pdf":    true,
 	"application/msword": true,
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.document": true,
 	"application/vnd.ms-excel": true,
-	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": true,
-	"application/vnd.ms-powerpoint": true,
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         true,
+	"application/vnd.ms-powerpoint":                                             true,
 	"application/vnd.openxmlformats-officedocument.presentationml.presentation": true,
-	"text/plain": true,
-	"text/csv": true,
-	"application/zip": true,
+	"text/plain":                   true,
+	"text/csv":                     true,
+	"application/zip":              true,
 	"application/x-zip-compressed": true,
 }
 

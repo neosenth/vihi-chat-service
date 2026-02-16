@@ -26,11 +26,11 @@ const (
 // ChatClientConfig configures the chat service client.
 // Set either (UserID + Authenticated) for user-context calls or ServiceName for service-to-service.
 type ChatClientConfig struct {
-	BaseURL      string
-	Timeout      time.Duration
-	UserID       string // For user-context; gateway sets this after JWT validation
-	Authenticated bool  // Set true when UserID is set (gateway sets "true")
-	ServiceName  string // For service-to-service; required for internal endpoints
+	BaseURL       string
+	Timeout       time.Duration
+	UserID        string // For user-context; gateway sets this after JWT validation
+	Authenticated bool   // Set true when UserID is set (gateway sets "true")
+	ServiceName   string // For service-to-service; required for internal endpoints
 }
 
 // ChatServiceClient wraps the generated ChatService client and adds auth headers.
@@ -144,7 +144,7 @@ func (c *ChatServiceClient) GetMessages(ctx context.Context, conversationID stri
 func (c *ChatServiceClient) MarkAsRead(ctx context.Context, conversationID, messageID string) (*chatv1.MarkAsReadResponse, error) {
 	resp, err := c.client.MarkAsRead(ctx, connect.NewRequest(&chatv1.MarkAsReadRequest{
 		ConversationId: conversationID,
-		MessageId:     messageID,
+		MessageId:      messageID,
 	}))
 	if err != nil {
 		return nil, err

@@ -115,10 +115,10 @@ func (c *Client) EnsureBucket(ctx context.Context) error {
 type MediaType string
 
 const (
-	MediaTypeImage    MediaType = "images"
-	MediaTypeVideo    MediaType = "videos"
-	MediaTypeFile     MediaType = "files"
-	MediaTypeAudio    MediaType = "audio"
+	MediaTypeImage     MediaType = "images"
+	MediaTypeVideo     MediaType = "videos"
+	MediaTypeFile      MediaType = "files"
+	MediaTypeAudio     MediaType = "audio"
 	MediaTypeThumbnail MediaType = "thumbnails"
 )
 

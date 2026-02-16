@@ -430,35 +430,38 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 		updatedAt = createdAt
 	}
 
-	// Handle null media URLs
-	var mediaURL, mediaThumbnailURL interface{}
+	// Handle null media URLs and optional video_share_id
+	var mediaURL, mediaThumbnailURL, videoShareID interface{}
 	if msg.MediaUrl != "" {
 		mediaURL = msg.MediaUrl
 	}
 	if msg.MediaThumbnailUrl != "" {
 		mediaThumbnailURL = msg.MediaThumbnailUrl
 	}
+	if msg.VideoShareId != "" {
+		videoShareID = msg.VideoShareId
+	}
 
 	_, err := r.db.Exec(ctx, `
         INSERT INTO messages (
-            id, conversation_id, sender_id, content, message_type, 
-            media_url, media_thumbnail_url, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            id, conversation_id, sender_id, content, message_type,
+            media_url, media_thumbnail_url, video_share_id, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
-		msg.MessageType.String(), mediaURL, mediaThumbnailURL, createdAt, updatedAt)
+		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID, createdAt, updatedAt)
 	return err
 }
 
 func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-               m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at,
+               m.media_url, m.media_thumbnail_url, m.video_share_id, m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
         LEFT JOIN message_reads mr ON m.id = mr.message_id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.created_at, m.updated_at
+                 m.media_url, m.media_thumbnail_url, m.video_share_id, m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
     `
@@ -494,12 +497,12 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		var readBy []string
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
-		var mediaUrl, mediaThumbnailUrl sql.NullString
+		var mediaUrl, mediaThumbnailUrl, videoShareID sql.NullString
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &createdAt, &updatedAt, &readBy)
+			&mediaThumbnailUrl, &videoShareID, &createdAt, &updatedAt, &readBy)
 		if err != nil {
 			return nil, false, err
 		}
@@ -514,12 +517,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 			msg.Content = content.String
 		}
 
-		// Handle nullable media URLs
+		// Handle nullable media URLs and video_share_id
 		if mediaUrl.Valid {
 			msg.MediaUrl = mediaUrl.String
 		}
 		if mediaThumbnailUrl.Valid {
 			msg.MediaThumbnailUrl = mediaThumbnailUrl.String
+		}
+		if videoShareID.Valid {
+			msg.VideoShareId = videoShareID.String
 		}
 
 		// Convert string message type to enum

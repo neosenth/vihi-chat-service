@@ -41,7 +41,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	// Restrict to conversations where current user is a participant (cp_me);
 	// aggregate ALL participants per conversation (cp) so response includes the "other" user.
 	query := `
-        SELECT c.id, c.type, c.created_at, c.updated_at,
+        SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
                json_agg(json_build_object(
                    'user_id', cp.user_id,
                    'username', cp.username,
@@ -65,7 +65,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
         LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
                          AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
-        GROUP BY c.id, c.type, c.created_at, c.updated_at,
+        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id,
                  m.content, m.created_at
         ORDER BY c.updated_at DESC
         LIMIT $2 OFFSET $3
@@ -108,11 +108,12 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		var lastMsgContent sql.NullString
 		var unreadCount int32
 		var typeStr string
+		var jobIDNull sql.NullString
 		var createdAt, updatedAt time.Time
 		var lastMsgTime sql.NullTime
 
 		err := rows.Scan(
-			&conv.Id, &typeStr, &createdAt, &updatedAt,
+			&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull,
 			&participantsJSON, &lastMsgContent, &lastMsgTime, &unreadCount,
 		)
 
@@ -132,6 +133,9 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 			conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_GROUP
 		default:
 			conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_DIRECT
+		}
+		if jobIDNull.Valid {
+			conv.JobId = &jobIDNull.String
 		}
 
 		conv.UnreadCount = int32(unreadCount)
@@ -255,7 +259,7 @@ func participantMapBool(m map[string]*client.UserInfo, id string) string {
 	return "db_fallback"
 }
 
-func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string) (*chatv1.Conversation, bool, error) {
+func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string, jobID string) (*chatv1.Conversation, bool, error) {
 	// Try to find existing conversation - check both user orders
 	var convID string
 	err := r.db.QueryRow(ctx, `
@@ -286,7 +290,11 @@ func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, ot
 	}
 	defer tx.Rollback(ctx)
 
-	_, err = tx.Exec(ctx, "INSERT INTO conversations (id, type) VALUES ($1, $2)", convID, "DIRECT")
+	if jobID != "" {
+		_, err = tx.Exec(ctx, "INSERT INTO conversations (id, type, job_id) VALUES ($1, $2, $3)", convID, "DIRECT", jobID)
+	} else {
+		_, err = tx.Exec(ctx, "INSERT INTO conversations (id, type) VALUES ($1, $2)", convID, "DIRECT")
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -327,10 +335,11 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	var conv chatv1.Conversation
 	var participantsJSON []byte
 	var typeStr string
+	var jobIDNull sql.NullString
 	var createdAt, updatedAt time.Time
 
 	err := r.db.QueryRow(ctx, `
-        SELECT c.id, c.type, c.created_at, c.updated_at,
+        SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
                COALESCE(json_agg(json_build_object(
                    'user_id', cp.user_id,
                    'username', cp.username
@@ -338,8 +347,8 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
         FROM conversations c
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
         WHERE c.id = $1
-        GROUP BY c.id, c.type, c.created_at, c.updated_at
-    `, convID).Scan(&conv.Id, &typeStr, &createdAt, &updatedAt, &participantsJSON)
+        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id
+    `, convID).Scan(&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull, &participantsJSON)
 
 	if err != nil {
 		return nil, err
@@ -357,6 +366,9 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 		conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_GROUP
 	default:
 		conv.Type = chatv1.ConversationType_CONVERSATION_TYPE_DIRECT
+	}
+	if jobIDNull.Valid {
+		conv.JobId = &jobIDNull.String
 	}
 
 	// Parse participants JSON and collect IDs
@@ -441,27 +453,44 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if msg.VideoShareId != "" {
 		videoShareID = msg.VideoShareId
 	}
+	var smartMsgType, smartMsgPayload, jobID interface{}
+	if msg.SmartMessageType != "" {
+		smartMsgType = msg.SmartMessageType
+	}
+	if msg.SmartMessagePayload != "" {
+		smartMsgPayload = msg.SmartMessagePayload
+	}
+	if msg.JobId != "" {
+		jobID = msg.JobId
+	}
 
 	_, err := r.db.Exec(ctx, `
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
-            media_url, media_thumbnail_url, video_share_id, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            media_url, media_thumbnail_url, video_share_id,
+            smart_message_type, smart_message_payload, job_id,
+            created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
-		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID, createdAt, updatedAt)
+		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID,
+		smartMsgType, smartMsgPayload, jobID, createdAt, updatedAt)
 	return err
 }
 
 func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-               m.media_url, m.media_thumbnail_url, m.video_share_id, m.created_at, m.updated_at,
+               m.media_url, m.media_thumbnail_url, m.video_share_id,
+               m.smart_message_type, m.smart_message_payload, m.job_id,
+               m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
         LEFT JOIN message_reads mr ON m.id = mr.message_id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.video_share_id, m.created_at, m.updated_at
+                 m.media_url, m.media_thumbnail_url, m.video_share_id,
+                 m.smart_message_type, m.smart_message_payload, m.job_id,
+                 m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
     `
@@ -498,11 +527,14 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl, videoShareID sql.NullString
+		var smartMsgType, smartMsgPayload, jobID sql.NullString
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &videoShareID, &createdAt, &updatedAt, &readBy)
+			&mediaThumbnailUrl, &videoShareID,
+			&smartMsgType, &smartMsgPayload, &jobID,
+			&createdAt, &updatedAt, &readBy)
 		if err != nil {
 			return nil, false, err
 		}
@@ -527,6 +559,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		if videoShareID.Valid {
 			msg.VideoShareId = videoShareID.String
 		}
+		if smartMsgType.Valid {
+			msg.SmartMessageType = smartMsgType.String
+		}
+		if smartMsgPayload.Valid {
+			msg.SmartMessagePayload = smartMsgPayload.String
+		}
+		if jobID.Valid {
+			msg.JobId = jobID.String
+		}
 
 		// Convert string message type to enum
 		switch messageTypeStr {
@@ -542,6 +583,8 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 		case "MESSAGE_TYPE_LOCATION":
 			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_LOCATION
+		case "MESSAGE_TYPE_SMART":
+			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
 		default:
 			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
 		}

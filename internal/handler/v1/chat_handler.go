@@ -83,7 +83,7 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
-	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, req.Msg.GetOtherUserId())
+	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, req.Msg.GetOtherUserId(), req.Msg.GetJobId())
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +167,16 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 	}
 
+	// Smart message: require job_id and smart_message_type
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_SMART {
+		if strings.TrimSpace(req.Msg.GetJobId()) == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id required for MESSAGE_TYPE_SMART"))
+		}
+		if strings.TrimSpace(req.Msg.GetSmartMessageType()) == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_message_type required for MESSAGE_TYPE_SMART"))
+		}
+	}
+
 	now := time.Now().UnixMilli()
 	msg := &chatv1.Message{
 		Id:                uuid.New().String(),
@@ -180,6 +190,11 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		VideoShareId:      videoShareID,
 		CreatedAt:         now,
 		UpdatedAt:         now,
+	}
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_SMART {
+		msg.SmartMessageType = strings.TrimSpace(req.Msg.GetSmartMessageType())
+		msg.SmartMessagePayload = req.Msg.GetSmartMessagePayload()
+		msg.JobId = strings.TrimSpace(req.Msg.GetJobId())
 	}
 
 	// Log media message details

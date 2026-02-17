@@ -100,7 +100,7 @@ func (c *UserClient) GetUserByUsername(ctx context.Context, username string) (*U
 		return nil, fmt.Errorf("user not found")
 	}
 
-	return c.toUserInfo(resp.Msg.User), nil
+	return c.publicUserToUserInfo(resp.Msg.User), nil
 }
 
 // SearchUsers searches for users by query (internal endpoint - service-to-service only)
@@ -121,7 +121,7 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 
 	results := make([]*UserInfo, 0, len(resp.Msg.Users))
 	for _, user := range resp.Msg.Users {
-		results = append(results, c.toUserInfo(user))
+		results = append(results, c.publicUserToUserInfo(user))
 	}
 
 	total := int64(0)
@@ -132,8 +132,31 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 	return results, total, nil
 }
 
-// toUserInfo converts a proto PublicUser to UserInfo
-func (c *UserClient) toUserInfo(user *userv1.PublicUser) *UserInfo {
+// toUserInfo converts a proto User to UserInfo
+func (c *UserClient) toUserInfo(user *userv1.User) *UserInfo {
+	if user == nil {
+		return nil
+	}
+
+	info := &UserInfo{
+		ID:        user.Id,
+		Username:  user.Username,
+		FirstName: user.FirstName,
+		LastName:  user.LastName,
+		Bio:       user.Bio,
+		Verified:  user.Verified,
+	}
+
+	if user.AvatarUrl != "" {
+		info.AvatarURL = user.AvatarUrl
+	}
+
+	return info
+}
+
+// publicUserToUserInfo converts a proto PublicUser to UserInfo
+// Used for RPCs that still return PublicUser (GetUserByUsername, SearchUsers)
+func (c *UserClient) publicUserToUserInfo(user *userv1.PublicUser) *UserInfo {
 	if user == nil {
 		return nil
 	}
@@ -149,8 +172,6 @@ func (c *UserClient) toUserInfo(user *userv1.PublicUser) *UserInfo {
 	if user.AvatarUrl != "" {
 		info.AvatarURL = user.AvatarUrl
 	}
-
-	// PublicUser does not expose verified; leave as false
 
 	return info
 }

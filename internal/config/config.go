@@ -136,13 +136,16 @@ func Load() (*Config, error) {
 			TopicChatEvents: getEnv("KAFKA_TOPIC_CHAT_EVENTS", "vihi.chat.events.v1"),
 		},
 		Service: ServiceConfig{
-			MaxMediaSize:      getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
-			DefaultPageSize:   getEnvInt("DEFAULT_PAGE_SIZE", 20),
-			MaxPageSize:       getEnvInt("MAX_PAGE_SIZE", 100),
-			ServiceName:       getEnv("SERVICE_NAME", "chat-service"),
-			InternalEndpoints: make(map[string]bool),
-			MediaAuthSecret:   getEnv("MEDIA_CDN_AUTH_SECRET", ""),
-			MediaCDNDomain:    getEnv("MEDIA_CDN_DOMAIN", ""),
+			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB
+			DefaultPageSize: getEnvInt("DEFAULT_PAGE_SIZE", 20),
+			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
+			ServiceName:     getEnv("SERVICE_NAME", "chat-service"),
+			InternalEndpoints: map[string]bool{
+				"/chat.v1.InternalChatService/GetOrCreateConversationInternal": true,
+				"/chat.v1.InternalChatService/SendMessageInternal":             true,
+			},
+			MediaAuthSecret: getEnv("MEDIA_CDN_AUTH_SECRET", ""),
+			MediaCDNDomain:  getEnv("MEDIA_CDN_DOMAIN", ""),
 		},
 		UserService: UserServiceConfig{
 			URL:     getEnv("USER_SERVICE_URL", "http://localhost:8001"),

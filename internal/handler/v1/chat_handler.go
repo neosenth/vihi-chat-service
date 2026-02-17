@@ -212,9 +212,24 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		return nil, err
 	}
 
-	// Get conversation participants and send message only to them
+	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+
+	// Get conversation participants and send message only to intended recipients
 	participants, err := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
 	if err == nil {
+		if targetRecipientID != "" {
+			isValidTarget := false
+			for _, participantID := range participants {
+				if participantID == targetRecipientID {
+					isValidTarget = true
+					break
+				}
+			}
+			if !isValidTarget {
+				return nil, connect.NewError(connect.CodePermissionDenied, errors.New("target recipient is not a participant of this conversation"))
+			}
+		}
+
 		event := &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_MessageSent{
 				MessageSent: &chatv1.MessageSent{Message: msg},
@@ -227,6 +242,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 		for _, participantID := range participants {
 			if participantID != userID {
+				if targetRecipientID != "" && participantID != targetRecipientID {
+					continue
+				}
 				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
 					// Only publish to Kafka when recipient is offline (notification service will send push).
@@ -257,6 +275,10 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 		h.bridge.PublishToUsers(ctx, recipientIDs, event)
 	} else {
+		if targetRecipientID != "" {
+			// Security: for recipient-targeted internal sends, never fallback to broadcast.
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("unable to resolve recipients for targeted send"))
+		}
 		// Fallback: broadcast to all if we can't get participants
 		h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_MessageSent{
@@ -272,6 +294,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	if recipients, _ := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId()); recipients != nil {
 		for _, participantID := range recipients {
 			if participantID != userID {
+				if targetRecipientID != "" && participantID != targetRecipientID {
+					continue
+				}
 				_ = h.service.InvalidateUnreadCounts(ctx, participantID)
 			}
 		}

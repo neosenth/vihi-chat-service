@@ -144,6 +144,7 @@ func main() {
 
 	// Initialize handler
 	chatHandler := handler.NewChatHandler(cfg, repo, chatService, chatPublisher, hub, hubBridge)
+	internalChatHandler := handler.NewInternalChatHandler(chatHandler)
 
 	// Create interceptors
 	interceptors := connect.WithInterceptors(
@@ -157,9 +158,14 @@ func main() {
 	path, httpHandler := chatv1connect.NewChatServiceHandler(chatHandler, interceptors)
 	mux.Handle(path, httpHandler)
 
+	// Register internal chat service (service-to-service)
+	internalPath, internalHandler := chatv1connect.NewInternalChatServiceHandler(internalChatHandler, interceptors)
+	mux.Handle(internalPath, internalHandler)
+
 	// Register gRPC reflection
 	reflector := grpcreflect.NewStaticReflector(
 		chatv1connect.ChatServiceName,
+		chatv1connect.InternalChatServiceName,
 	)
 
 	// Enable reflection if enabled

@@ -24,6 +24,12 @@ type ChatRepository struct {
 	userClient *client.UserClient
 }
 
+type SharedVideoItem struct {
+	VideoID        string
+	SharedByUserID string
+	SharedAtMs     int64
+}
+
 func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	db, err := pgxpool.New(context.Background(), cfg.GetDatabaseURL())
 	if err != nil {
@@ -643,6 +649,82 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 	}
 
 	return messages, hasNext, nil
+}
+
+func (r *ChatRepository) ListConversationSharedVideos(
+	ctx context.Context,
+	convID string,
+	pagination *commonv1.PaginationRequest,
+	pivotVideoID string,
+) ([]SharedVideoItem, bool, error) {
+	if pagination == nil {
+		pagination = &commonv1.PaginationRequest{Page: 1, PageSize: 20}
+	}
+	limit := pagination.GetPageSize()
+	if limit <= 0 {
+		limit = 20
+	}
+	const maxSharedVideosPageSize = 100
+	if limit > maxSharedVideosPageSize {
+		limit = maxSharedVideosPageSize
+	}
+	offset := (pagination.GetPage() - 1) * limit
+	if offset < 0 {
+		offset = 0
+	}
+	queryLimit := limit + 1
+
+	// Deduplicate by video_share_id per conversation using latest message timestamp.
+	// Optional pivotVideoID is prioritized on first page without changing overall ordering guarantees.
+	query := `
+		WITH dedup AS (
+			SELECT
+				m.video_share_id,
+				MAX(m.created_at) AS shared_at,
+				(array_agg(m.sender_id ORDER BY m.created_at DESC))[1] AS shared_by_user_id
+			FROM messages m
+			WHERE m.conversation_id = $1::uuid
+			  AND m.is_deleted = false
+			  AND m.message_type = 'MESSAGE_TYPE_VIDEO_SHARE'
+			  AND m.video_share_id IS NOT NULL
+			  AND m.video_share_id <> ''
+			GROUP BY m.video_share_id
+		)
+		SELECT
+			d.video_share_id,
+			d.shared_by_user_id,
+			d.shared_at
+		FROM dedup d
+		ORDER BY
+			CASE WHEN $4 <> '' AND d.video_share_id = $4 THEN 0 ELSE 1 END ASC,
+			d.shared_at DESC
+		LIMIT $2 OFFSET $3
+	`
+
+	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset, pivotVideoID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	items := make([]SharedVideoItem, 0, limit)
+	for rows.Next() {
+		var videoID, sharedByUserID string
+		var sharedAt time.Time
+		if err := rows.Scan(&videoID, &sharedByUserID, &sharedAt); err != nil {
+			return nil, false, err
+		}
+		items = append(items, SharedVideoItem{
+			VideoID:        videoID,
+			SharedByUserID: sharedByUserID,
+			SharedAtMs:     sharedAt.UnixMilli(),
+		})
+	}
+	hasNext := len(items) > int(limit)
+	if hasNext {
+		items = items[:int(limit)]
+	}
+	return items, hasNext, nil
 }
 
 func (r *ChatRepository) GetConversationParticipants(ctx context.Context, convID string) ([]string, error) {

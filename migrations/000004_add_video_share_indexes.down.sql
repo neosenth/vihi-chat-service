@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS idx_messages_conv_video_share_id;
+DROP INDEX IF EXISTS idx_messages_conv_video_share_created_desc;

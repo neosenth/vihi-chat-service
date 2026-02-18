@@ -342,6 +342,54 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	return resp, nil
 }
 
+func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedVideosRequest]) (*connect.Response[chatv1.ListConversationSharedVideosResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := h.repo.IsParticipant(ctx, req.Msg.GetConversationId(), userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+
+	items, hasNext, err := h.repo.ListConversationSharedVideos(
+		ctx,
+		req.Msg.GetConversationId(),
+		req.Msg.GetPagination(),
+		strings.TrimSpace(req.Msg.GetPivotVideoId()),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	respItems := make([]*chatv1.SharedVideoItem, 0, len(items))
+	for _, it := range items {
+		if it.VideoID == "" {
+			continue
+		}
+		respItems = append(respItems, &chatv1.SharedVideoItem{
+			VideoId:        it.VideoID,
+			SharedByUserId: it.SharedByUserID,
+			SharedAt:       it.SharedAtMs,
+		})
+	}
+
+	paginationReq := req.Msg.GetPagination()
+	paginationResp := &commonv1.PaginationResponse{
+		Page:        paginationReq.GetPage(),
+		PageSize:    paginationReq.GetPageSize(),
+		HasNext:     hasNext,
+		HasPrevious: paginationReq.GetPage() > 1,
+	}
+	return connect.NewResponse(&chatv1.ListConversationSharedVideosResponse{
+		Items:      respItems,
+		Pagination: paginationResp,
+	}), nil
+}
+
 func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv1.MarkAsReadRequest]) (*connect.Response[chatv1.MarkAsReadResponse], error) {
 	userID, err := userIDFromContext(ctx)
 	if err != nil {

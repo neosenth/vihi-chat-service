@@ -39,6 +39,10 @@ type ChatMessageEvent struct {
 	SenderID       string `json:"sender_id"`
 	RecipientID    string `json:"recipient_id"`
 	Content        string `json:"content"`
+	MessageType    string `json:"message_type"`
+	SmartType      string `json:"smart_message_type,omitempty"`
+	SmartPayload   string `json:"smart_message_payload,omitempty"`
+	JobID          string `json:"job_id,omitempty"`
 	Timestamp      int64  `json:"timestamp"`
 }
 

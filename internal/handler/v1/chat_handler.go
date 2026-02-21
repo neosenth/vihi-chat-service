@@ -263,6 +263,10 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 							SenderID:       userID,
 							RecipientID:    participantID,
 							Content:        contentPreview,
+							MessageType:    msg.MessageType.String(),
+							SmartType:      msg.GetSmartMessageType(),
+							SmartPayload:   msg.GetSmartMessagePayload(),
+							JobID:          msg.GetJobId(),
 							Timestamp:      msg.CreatedAt,
 						}); pubErr != nil {
 							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to Kafka (FCM may not be sent)")

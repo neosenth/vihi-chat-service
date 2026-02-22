@@ -215,19 +215,26 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	senderDisplayName := ""
 	senderUsername := ""
 	senderAvatarURL := ""
-	if senderMap, lookupErr := h.repo.GetUserByID(ctx, userID); lookupErr == nil && senderMap != nil {
-		if value, ok := (*senderMap)["display_name"].(string); ok {
-			senderDisplayName = strings.TrimSpace(value)
+	senderMetaLoaded := false
+	loadSenderMeta := func() {
+		if senderMetaLoaded {
+			return
 		}
-		if value, ok := (*senderMap)["username"].(string); ok {
-			senderUsername = strings.TrimSpace(value)
+		senderMetaLoaded = true
+		if senderMap, lookupErr := h.repo.GetUserByID(ctx, userID); lookupErr == nil && senderMap != nil {
+			if value, ok := (*senderMap)["display_name"].(string); ok {
+				senderDisplayName = strings.TrimSpace(value)
+			}
+			if value, ok := (*senderMap)["username"].(string); ok {
+				senderUsername = strings.TrimSpace(value)
+			}
+			if value, ok := (*senderMap)["avatar_url"].(string); ok {
+				senderAvatarURL = strings.TrimSpace(value)
+			}
 		}
-		if value, ok := (*senderMap)["avatar_url"].(string); ok {
-			senderAvatarURL = strings.TrimSpace(value)
+		if senderDisplayName == "" {
+			senderDisplayName = senderUsername
 		}
-	}
-	if senderDisplayName == "" {
-		senderDisplayName = senderUsername
 	}
 
 	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
@@ -295,6 +302,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 						if err == nil {
 							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to Kafka for FCM")
 						}
+						loadSenderMeta()
 						if pubErr := h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
 							MessageID:         msg.Id,
 							ConversationID:    msg.ConversationId,

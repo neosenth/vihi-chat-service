@@ -34,16 +34,21 @@ type Publisher struct {
 
 // ChatMessageEvent payload inside CloudEvent data for message-sent (future: reactions in separate types)
 type ChatMessageEvent struct {
-	MessageID      string `json:"message_id"`
-	ConversationID string `json:"conversation_id"`
-	SenderID       string `json:"sender_id"`
-	RecipientID    string `json:"recipient_id"`
-	Content        string `json:"content"`
-	MessageType    string `json:"message_type"`
-	SmartType      string `json:"smart_message_type,omitempty"`
-	SmartPayload   string `json:"smart_message_payload,omitempty"`
-	JobID          string `json:"job_id,omitempty"`
-	Timestamp      int64  `json:"timestamp"`
+	MessageID         string `json:"message_id"`
+	ConversationID    string `json:"conversation_id"`
+	SenderID          string `json:"sender_id"`
+	SenderDisplayName string `json:"sender_display_name,omitempty"`
+	SenderUsername    string `json:"sender_username,omitempty"`
+	SenderAvatarURL   string `json:"sender_avatar_url,omitempty"`
+	RecipientID       string `json:"recipient_id"`
+	Content           string `json:"content"`
+	MessagePreview    string `json:"message_preview,omitempty"`
+	ThumbnailURL      string `json:"thumbnail_url,omitempty"`
+	MessageType       string `json:"message_type"`
+	SmartType         string `json:"smart_message_type,omitempty"`
+	SmartPayload      string `json:"smart_message_payload,omitempty"`
+	JobID             string `json:"job_id,omitempty"`
+	Timestamp         int64  `json:"timestamp"`
 }
 
 // NewPublisher creates a Kafka publisher for chat events

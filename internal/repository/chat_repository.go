@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/client"
@@ -892,6 +893,13 @@ func (r *ChatRepository) GetUserByID(ctx context.Context, userID string) (*map[s
 	user := map[string]interface{}{
 		"id":       userInfo.ID,
 		"username": userInfo.Username,
+	}
+	displayName := strings.TrimSpace(strings.TrimSpace(userInfo.FirstName) + " " + strings.TrimSpace(userInfo.LastName))
+	if displayName == "" {
+		displayName = userInfo.Username
+	}
+	if displayName != "" {
+		user["display_name"] = displayName
 	}
 
 	if userInfo.AvatarURL != "" {

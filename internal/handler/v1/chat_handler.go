@@ -212,6 +212,24 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		return nil, err
 	}
 
+	senderDisplayName := ""
+	senderUsername := ""
+	senderAvatarURL := ""
+	if senderMap, lookupErr := h.repo.GetUserByID(ctx, userID); lookupErr == nil && senderMap != nil {
+		if value, ok := (*senderMap)["display_name"].(string); ok {
+			senderDisplayName = strings.TrimSpace(value)
+		}
+		if value, ok := (*senderMap)["username"].(string); ok {
+			senderUsername = strings.TrimSpace(value)
+		}
+		if value, ok := (*senderMap)["avatar_url"].(string); ok {
+			senderAvatarURL = strings.TrimSpace(value)
+		}
+	}
+	if senderDisplayName == "" {
+		senderDisplayName = senderUsername
+	}
+
 	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
 
 	// Get conversation participants and send message only to intended recipients
@@ -236,9 +254,29 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 			},
 		}
 		var recipientIDs []string
-		contentPreview := msg.Content
+		contentPreview := strings.TrimSpace(msg.Content)
+		if contentPreview == "" {
+			switch msgType {
+			case chatv1.MessageType_MESSAGE_TYPE_IMAGE:
+				contentPreview = "sent a photo"
+			case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+				contentPreview = "sent a video"
+			case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
+				contentPreview = "sent a document"
+			case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
+				contentPreview = "shared a location"
+			case chatv1.MessageType_MESSAGE_TYPE_SMART:
+				contentPreview = "sent an update"
+			default:
+				contentPreview = "sent a message"
+			}
+		}
 		if len(contentPreview) > 100 {
 			contentPreview = contentPreview[:100] + "..."
+		}
+		thumbnailURL := strings.TrimSpace(msg.GetMediaThumbnailUrl())
+		if thumbnailURL == "" && msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE {
+			thumbnailURL = strings.TrimSpace(msg.GetMediaUrl())
 		}
 		for _, participantID := range participants {
 			if participantID != userID {
@@ -258,16 +296,21 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to Kafka for FCM")
 						}
 						if pubErr := h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
-							MessageID:      msg.Id,
-							ConversationID: msg.ConversationId,
-							SenderID:       userID,
-							RecipientID:    participantID,
-							Content:        contentPreview,
-							MessageType:    msg.MessageType.String(),
-							SmartType:      msg.GetSmartMessageType(),
-							SmartPayload:   msg.GetSmartMessagePayload(),
-							JobID:          msg.GetJobId(),
-							Timestamp:      msg.CreatedAt,
+							MessageID:         msg.Id,
+							ConversationID:    msg.ConversationId,
+							SenderID:          userID,
+							SenderDisplayName: senderDisplayName,
+							SenderUsername:    senderUsername,
+							SenderAvatarURL:   senderAvatarURL,
+							RecipientID:       participantID,
+							Content:           contentPreview,
+							MessagePreview:    contentPreview,
+							ThumbnailURL:      thumbnailURL,
+							MessageType:       msg.MessageType.String(),
+							SmartType:         msg.GetSmartMessageType(),
+							SmartPayload:      msg.GetSmartMessagePayload(),
+							JobID:             msg.GetJobId(),
+							Timestamp:         msg.CreatedAt,
 						}); pubErr != nil {
 							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to Kafka (FCM may not be sent)")
 						}

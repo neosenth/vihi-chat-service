@@ -13,7 +13,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
-	"git.xsenth.com/neosenth/vihi-chat-service/pkg/kafka"
+	natspkg "git.xsenth.com/neosenth/vihi-chat-service/pkg/nats"
 
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
@@ -31,10 +31,10 @@ type ChatHandler struct {
 	hub           *streaming.Hub
 	bridge        *streaming.HubBridge
 	cfg           *config.Config
-	chatPublisher *kafka.Publisher
+	chatPublisher *natspkg.Publisher
 }
 
-func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *kafka.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
+func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *natspkg.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
 	return &ChatHandler{
 		repo:          repo,
 		service:       svc,
@@ -292,18 +292,18 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				}
 				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
-					// Only publish to Kafka when recipient is offline (notification service will send push).
+					// Only publish to NATS when recipient is offline (notification service will send push).
 					// Fail open: if presence check errors, publish so we don't miss notifications.
 					online, err := h.service.GetUserOnlineStatus(ctx, participantID)
 					if err != nil {
-						log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for Kafka decision; publishing (fail open)")
+						log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for NATS publish decision; publishing (fail open)")
 					}
 					if err != nil || !online {
 						if err == nil {
-							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to Kafka for FCM")
+							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to NATS for FCM")
 						}
 						loadSenderMeta()
-						if pubErr := h.chatPublisher.PublishChatMessage(ctx, kafka.ChatMessageEvent{
+						if pubErr := h.chatPublisher.PublishChatMessage(ctx, natspkg.ChatMessageEvent{
 							MessageID:         msg.Id,
 							ConversationID:    msg.ConversationId,
 							SenderID:          userID,
@@ -320,10 +320,10 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 							JobID:             msg.GetJobId(),
 							Timestamp:         msg.CreatedAt,
 						}); pubErr != nil {
-							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to Kafka (FCM may not be sent)")
+							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to NATS (FCM may not be sent)")
 						}
 					} else {
-						log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping Kafka publish for FCM")
+						log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping NATS publish for FCM")
 					}
 				}
 			}

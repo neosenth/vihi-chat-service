@@ -17,15 +17,16 @@ type Config struct {
 	Database    DatabaseConfig
 	Redis       RedisConfig
 	S3          S3Config
-	Kafka       KafkaConfig
+	NATS        NATSConfig
 	Service     ServiceConfig
 	UserService UserServiceConfig
 }
 
-// KafkaConfig holds Kafka configuration for publishing chat events
-type KafkaConfig struct {
-	Brokers         []string
-	TopicChatEvents string
+// NATSConfig holds NATS configuration for publishing chat events
+type NATSConfig struct {
+	Servers         []string
+	AuthToken       string
+	SubjectChatEvents string
 }
 
 // ServerConfig holds server-related configuration
@@ -131,9 +132,10 @@ func Load() (*Config, error) {
 			UseSSL:          getEnvBool("S3_USE_SSL", false),
 			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
 		},
-		Kafka: KafkaConfig{
-			Brokers:         getEnvSlice("KAFKA_BROKERS", []string{"localhost:9092"}),
-			TopicChatEvents: getEnv("KAFKA_TOPIC_CHAT_EVENTS", "vihi.chat.events.v1"),
+		NATS: NATSConfig{
+			Servers:         getEnvSlice("NATS_SERVERS", []string{"nats://localhost:4222"}),
+			AuthToken:       getEnv("NATS_AUTH_TOKEN", ""),
+			SubjectChatEvents: getEnv("NATS_SUBJECT_CHAT_EVENTS", "vihi.chat.events.v1"),
 		},
 		Service: ServiceConfig{
 			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB

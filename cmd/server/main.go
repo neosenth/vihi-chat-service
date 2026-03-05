@@ -22,7 +22,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
-	"git.xsenth.com/neosenth/vihi-chat-service/pkg/kafka"
+	natspkg "git.xsenth.com/neosenth/vihi-chat-service/pkg/nats"
 	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
 
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
@@ -121,16 +121,16 @@ func main() {
 		Config:   cfg,
 	})
 
-	// Optional Kafka publisher for chat.events (notification service and others)
-	var chatPublisher *kafka.Publisher
-	if len(cfg.Kafka.Brokers) > 0 && cfg.Kafka.TopicChatEvents != "" {
-		var errKafka error
-		chatPublisher, errKafka = kafka.NewPublisher(cfg.Kafka.Brokers, cfg.Kafka.TopicChatEvents)
-		if errKafka != nil {
-			logger.Warn("Kafka chat publisher disabled", "error", errKafka)
+	// Optional NATS publisher for chat.events (notification service and others)
+	var chatPublisher *natspkg.Publisher
+	if len(cfg.NATS.Servers) > 0 && cfg.NATS.SubjectChatEvents != "" {
+		var errNATS error
+		chatPublisher, errNATS = natspkg.NewPublisher(cfg.NATS.Servers, cfg.NATS.AuthToken, cfg.NATS.SubjectChatEvents)
+		if errNATS != nil {
+			logger.Warn("NATS chat publisher disabled", "error", errNATS)
 		} else {
 			defer chatPublisher.Close()
-			logger.Info("Kafka chat publisher enabled", "topic", cfg.Kafka.TopicChatEvents)
+			logger.Info("NATS chat publisher enabled", "subject", cfg.NATS.SubjectChatEvents)
 		}
 	}
 

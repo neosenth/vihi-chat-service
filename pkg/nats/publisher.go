@@ -1,13 +1,14 @@
-package kafka
+package nats
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/segmentio/kafka-go"
+	"github.com/nats-io/nats.go"
 )
 
 // CloudEvents 1.0 type/source for chat.events (future: vihi.chat.reaction.added, etc.)
@@ -26,10 +27,11 @@ type CloudEventEnvelope struct {
 	Data        json.RawMessage `json:"data"`
 }
 
-// Publisher publishes chat events to Kafka for notification service
+// Publisher publishes chat events to NATS for notification service
 type Publisher struct {
-	writer *kafka.Writer
-	topic  string
+	nc    *nats.Conn
+	js    nats.JetStreamContext
+	subject string
 }
 
 // ChatMessageEvent payload inside CloudEvent data for message-sent (future: reactions in separate types)
@@ -51,19 +53,31 @@ type ChatMessageEvent struct {
 	Timestamp         int64  `json:"timestamp"`
 }
 
-// NewPublisher creates a Kafka publisher for chat events
-func NewPublisher(brokers []string, topic string) (*Publisher, error) {
-	if len(brokers) == 0 || topic == "" {
-		return nil, fmt.Errorf("kafka brokers and topic required")
+// NewPublisher creates a NATS publisher for chat events
+func NewPublisher(servers []string, authToken, subject string) (*Publisher, error) {
+	if len(servers) == 0 || subject == "" {
+		return nil, fmt.Errorf("NATS server URL and subject required")
+	}
+	natsServers := strings.Join(servers, ",")
+	if natsServers == "" {
+		return nil, fmt.Errorf("NATS server URL is empty")
+	}
+	if strings.TrimSpace(authToken) == "" {
+		return nil, fmt.Errorf("NATS auth token is empty")
+	}
+	nc, err := nats.Connect(natsServers, nats.Token(authToken), nats.Name("vihi-chat-service-publisher"))
+	if err != nil {
+		return nil, fmt.Errorf("connect NATS: %w", err)
+	}
+	js, err := nc.JetStream()
+	if err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("create JetStream context: %w", err)
 	}
 	return &Publisher{
-		writer: &kafka.Writer{
-			Addr:         kafka.TCP(brokers...),
-			Topic:        topic,
-			Balancer:     &kafka.LeastBytes{},
-			BatchTimeout: 10 * time.Millisecond,
-		},
-		topic: topic,
+		nc:    nc,
+		js:    js,
+		subject: subject,
 	}, nil
 }
 
@@ -86,17 +100,25 @@ func (p *Publisher) PublishChatMessage(ctx context.Context, evt ChatMessageEvent
 	if err != nil {
 		return fmt.Errorf("marshal CloudEvent: %w", err)
 	}
-	msg := kafka.Message{
-		Key:   []byte(evt.RecipientID),
-		Value: value,
+	msg := &nats.Msg{
+		Subject: p.subject,
+		Data:    value,
+		Header: nats.Header{
+			"X-Message-Key": []string{evt.RecipientID},
+			"Nats-Msg-Id":   []string{ce.ID},
+		},
 	}
-	if err := p.writer.WriteMessages(ctx, msg); err != nil {
+	if _, err := p.js.PublishMsg(msg, nats.Context(ctx)); err != nil {
 		return fmt.Errorf("publish chat message event: %w", err)
 	}
 	return nil
 }
 
-// Close closes the Kafka writer
+// Close closes the NATS connection
 func (p *Publisher) Close() error {
-	return p.writer.Close()
+	if p == nil || p.nc == nil {
+		return nil
+	}
+	p.nc.Close()
+	return nil
 }

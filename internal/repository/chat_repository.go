@@ -102,7 +102,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	defer rows.Close()
 
 	type convData struct {
-		conv             chatv1.Conversation
+		conv             *chatv1.Conversation
 		participantsJSON []byte
 	}
 
@@ -171,7 +171,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		}
 
 		convsData = append(convsData, convData{
-			conv:             conv,
+			conv:             &conv,
 			participantsJSON: participantsJSON,
 		})
 	}
@@ -232,6 +232,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 					if userInfo, ok := participantMap[p.UserID]; ok {
 						participant.FirstName = userInfo.FirstName
 						participant.LastName = userInfo.LastName
+						participant.AvatarUrl = userInfo.AvatarURL
 						if userInfo.Username != "" {
 							participant.Username = userInfo.Username
 						} else if p.Username != "" {
@@ -253,7 +254,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 			conv.Participants = []*chatv1.Participant{}
 		}
 
-		conversations = append(conversations, &conv)
+		conversations = append(conversations, conv)
 	}
 
 	return conversations, hasNext, nil
@@ -345,17 +346,39 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	var jobIDNull sql.NullString
 	var createdAt, updatedAt time.Time
 
+	var lastMsgContent sql.NullString
+	var lastMsgType sql.NullString
+	var lastMsgTime sql.NullTime
+	var unreadCount int32
+
 	err := r.db.QueryRow(ctx, `
         SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
                COALESCE(json_agg(json_build_object(
                    'user_id', cp.user_id,
                    'username', cp.username
-               )) FILTER (WHERE cp.user_id IS NOT NULL), '[]'::json) as participants
+               )) FILTER (WHERE cp.user_id IS NOT NULL), '[]'::json) as participants,
+               m.content AS last_message_content,
+               m.message_type AS last_message_type,
+               m.created_at AS last_message_time,
+               COALESCE((
+                   SELECT COUNT(*)
+                   FROM messages m2
+                   LEFT JOIN message_reads mr ON mr.message_id = m2.id AND mr.user_id = $2
+                   WHERE m2.conversation_id = c.id
+                     AND m2.is_deleted = false
+                     AND m2.sender_id != $2
+                     AND mr.message_id IS NULL
+               ), 0) AS unread_count
         FROM conversations c
         LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
+        LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
+                         AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
         WHERE c.id = $1
-        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id
-    `, convID).Scan(&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull, &participantsJSON)
+        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id, m.content, m.message_type, m.created_at
+    `, convID, currentUserID).Scan(
+		&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull, &participantsJSON,
+		&lastMsgContent, &lastMsgType, &lastMsgTime, &unreadCount,
+	)
 
 	if err != nil {
 		return nil, err
@@ -364,6 +387,17 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	// Convert timestamps to Unix milliseconds
 	conv.CreatedAt = createdAt.UnixMilli()
 	conv.UpdatedAt = updatedAt.UnixMilli()
+	conv.UnreadCount = unreadCount
+
+	// Populate last message if available
+	if lastMsgContent.Valid {
+		conv.LastMessage = &chatv1.Message{
+			Content: lastMsgContent.String,
+		}
+		if lastMsgTime.Valid {
+			conv.LastMessage.CreatedAt = lastMsgTime.Time.UnixMilli()
+		}
+	}
 
 	// Convert string type to enum
 	switch typeStr {
@@ -420,6 +454,7 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 			if userInfo, ok := participantMap[p.UserID]; ok {
 				participant.FirstName = userInfo.FirstName
 				participant.LastName = userInfo.LastName
+				participant.AvatarUrl = userInfo.AvatarURL
 				if userInfo.Username != "" {
 					participant.Username = userInfo.Username
 				} else if p.Username != "" {
@@ -438,6 +473,40 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	}
 
 	return &conv, nil
+}
+
+// GetConversationByID is the public wrapper used by the handler and test code.
+func (r *ChatRepository) GetConversationByID(ctx context.Context, convID, currentUserID string) (*chatv1.Conversation, error) {
+	return r.getConversationByID(ctx, convID, currentUserID)
+}
+
+// GetConversationContactIDs returns all distinct user IDs that share at least one
+// conversation with userID. Used to scope presence broadcasts so users only receive
+// presence events from people they actually chat with.
+func (r *ChatRepository) GetConversationContactIDs(ctx context.Context, userID string) ([]string, error) {
+	rows, err := r.db.Query(ctx, `
+        SELECT DISTINCT cp.user_id
+        FROM conversation_participants cp
+        WHERE cp.conversation_id IN (
+            SELECT conversation_id FROM conversation_participants WHERE user_id = $1
+        ) AND cp.user_id != $1
+    `, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		if uid != "" {
+			ids = append(ids, uid)
+		}
+	}
+	return ids, rows.Err()
 }
 
 func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message) error {

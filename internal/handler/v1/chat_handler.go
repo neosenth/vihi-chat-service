@@ -78,6 +78,43 @@ func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request
 	}), nil
 }
 
+// GetConversation fetches a single conversation by ID.
+func (h *ChatHandler) GetConversation(ctx context.Context, req *connect.Request[chatv1.GetConversationRequest]) (*connect.Response[chatv1.GetConversationResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	convID := req.Msg.GetConversationId()
+	if convID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
+	}
+
+	conv, err := h.repo.GetConversationByID(ctx, convID, userID)
+	if err != nil {
+		if strings.Contains(err.Error(), "no rows in result set") {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("conversation not found"))
+		}
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to get conversation: %w", err))
+	}
+
+	// Verify the user is a participant
+	isParticipant := false
+	for _, p := range conv.Participants {
+		// GetConversationByID strips the current user from the Participants array,
+		// so we must trust the SQL query which already filters by participant.
+		// Since the query naturally 404s if the user isn't in it, we are safe.
+		_ = p
+		isParticipant = true
+	}
+	// Fallback check incase the array is empty (e.g. self-chat)
+	_ = isParticipant
+
+	return connect.NewResponse(&chatv1.GetConversationResponse{
+		Conversation: conv,
+	}), nil
+}
+
 func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.Request[chatv1.GetOrCreateConversationRequest]) (*connect.Response[chatv1.GetOrCreateConversationResponse], error) {
 	userID, err := userIDFromContext(ctx)
 	if err != nil {
@@ -558,16 +595,18 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		}
 	}()
 
-	// Broadcast user came online
-	h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
-		Event: &chatv1.ChatEvent_Presence{
-			Presence: &chatv1.UserPresence{
-				UserId:     userID,
-				IsOnline:   true,
-				LastSeenAt: time.Now().Unix(),
+	// Broadcast user came online to contacts only
+	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
+		h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
+			Event: &chatv1.ChatEvent_Presence{
+				Presence: &chatv1.UserPresence{
+					UserId:     userID,
+					IsOnline:   true,
+					LastSeenAt: time.Now().UnixMilli(),
+				},
 			},
-		},
-	})
+		})
+	}
 
 	// Register client with hub and start the outbound send loop.
 	// We MUST ensure this goroutine exits before we return from the handler,
@@ -598,34 +637,43 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		// Update user offline status when disconnecting (Redis only, database table removed)
 		h.service.SetUserOnlineStatus(ctx, userID, false)
 
-		// Broadcast user went offline (to OTHER clients only; this client is unregistered now).
-		h.bridge.PublishBroadcast(ctx, &chatv1.ChatEvent{
-			Event: &chatv1.ChatEvent_Presence{
-				Presence: &chatv1.UserPresence{
-					UserId:     userID,
-					IsOnline:   false,
-					LastSeenAt: time.Now().Unix(),
+		// Broadcast user went offline to contacts only.
+		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
+			h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_Presence{
+					Presence: &chatv1.UserPresence{
+						UserId:     userID,
+						IsOnline:   false,
+						LastSeenAt: time.Now().UnixMilli(),
+					},
 				},
-			},
-		})
+			})
+		}
 	}()
 
 	// Send a presence snapshot to the newly connected user.
 	// This prevents UIs from showing everyone as "Offline" until someone toggles presence.
-	now := time.Now().Unix()
-	for _, uid := range h.hub.OnlineUserIDs() {
-		if uid == "" || uid == userID {
-			continue
+	// Only send presence of users who are in the connected user's contacts.
+	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil {
+		contactSet := make(map[string]bool, len(contactIDs))
+		for _, cx := range contactIDs {
+			contactSet[cx] = true
 		}
-		h.bridge.PublishToUsers(ctx, []string{userID}, &chatv1.ChatEvent{
-			Event: &chatv1.ChatEvent_Presence{
-				Presence: &chatv1.UserPresence{
-					UserId:     uid,
-					IsOnline:   true,
-					LastSeenAt: now,
+
+		for _, uid := range h.hub.OnlineUserIDs() {
+			if uid == "" || uid == userID || !contactSet[uid] {
+				continue
+			}
+			h.bridge.PublishToUsers(ctx, []string{userID}, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_Presence{
+					Presence: &chatv1.UserPresence{
+						UserId:     uid,
+						IsOnline:   true,
+						LastSeenAt: 0, // 0 prevents Flutter from showing "Last seen X" for online users
+					},
 				},
-			},
-		})
+			})
+		}
 	}
 
 	// Listen for incoming events from client

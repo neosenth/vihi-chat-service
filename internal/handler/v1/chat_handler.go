@@ -634,20 +634,25 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		unregister()
 		<-done
 
-		// Update user offline status when disconnecting (Redis only, database table removed)
-		h.service.SetUserOnlineStatus(ctx, userID, false)
+		// IMPORTANT: The gRPC context is automatically cancelled when the stream closes!
+		// We must detach it to allow our cleanup database/Redis/NATS calls to succeed.
+		detachedCtx := context.WithoutCancel(ctx)
 
-		// Broadcast user went offline to contacts only.
-		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
-			h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
-				Event: &chatv1.ChatEvent_Presence{
-					Presence: &chatv1.UserPresence{
-						UserId:     userID,
-						IsOnline:   false,
-						LastSeenAt: time.Now().UnixMilli(),
+		// Only broadcast offline if they have no other stream sessions open on this node.
+		if !h.hub.IsOnline(userID) {
+			h.service.SetUserOnlineStatus(detachedCtx, userID, false)
+
+			if contactIDs, err := h.repo.GetConversationContactIDs(detachedCtx, userID); err == nil && len(contactIDs) > 0 {
+				h.bridge.PublishToUsers(detachedCtx, contactIDs, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_Presence{
+						Presence: &chatv1.UserPresence{
+							UserId:     userID,
+							IsOnline:   false,
+							LastSeenAt: time.Now().UnixMilli(),
+						},
 					},
-				},
-			})
+				})
+			}
 		}
 	}()
 

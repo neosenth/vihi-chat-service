@@ -19,6 +19,9 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// ErrSmartMessagePayloadUpdateNotFound is returned when no SMART row matches conversation_id + message_id.
+var ErrSmartMessagePayloadUpdateNotFound = errors.New("smart message not found or not updatable")
+
 type ChatRepository struct {
 	db         *pgxpool.Pool
 	cfg        *config.Config
@@ -45,35 +48,45 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 }
 
 func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
-	// Restrict to conversations where current user is a participant (cp_me);
-	// aggregate ALL participants per conversation (cp) so response includes the "other" user.
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
-               json_agg(json_build_object(
-                   'user_id', cp.user_id,
-                   'username', cp.username,
-                   'avatar_url', cp.avatar_url,
-                   'last_read_at', cp.last_read_at,
-                   'is_muted', cp.is_muted
-               )) FILTER (WHERE cp.user_id IS NOT NULL) as participants,
-               m.content as last_message_content,
-               m.created_at as last_message_time,
-               COALESCE((
-                   SELECT COUNT(*)
-                   FROM messages m2
-                   LEFT JOIN message_reads mr ON mr.message_id = m2.id AND mr.user_id = $1
-                   WHERE m2.conversation_id = c.id 
-                     AND m2.is_deleted = false 
-                     AND m2.sender_id != $1
-                     AND mr.message_id IS NULL
-               ), 0) as unread_count
+               COALESCE(cp_data.participants, '[]'::json) AS participants,
+               lm.content AS last_message_content,
+               lm.created_at AS last_message_time,
+               COALESCE(unread_data.unread_count, 0) AS unread_count
         FROM conversations c
-        INNER JOIN conversation_participants cp_me ON c.id = cp_me.conversation_id AND cp_me.user_id = $1
-        LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
-        LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
-                         AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
-        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id,
-                 m.content, m.created_at
+        INNER JOIN conversation_participants cp_me
+                ON c.id = cp_me.conversation_id AND cp_me.user_id = $1
+        LEFT JOIN LATERAL (
+            SELECT json_agg(json_build_object(
+                'user_id', cp.user_id,
+                'username', cp.username,
+                'avatar_url', cp.avatar_url,
+                'last_read_at', cp.last_read_at,
+                'is_muted', cp.is_muted
+            ) ORDER BY cp.user_id) AS participants
+            FROM conversation_participants cp
+            WHERE cp.conversation_id = c.id
+        ) cp_data ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT m.content, m.created_at
+            FROM messages m
+            WHERE m.conversation_id = c.id
+              AND m.is_deleted = false
+              AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $1)
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT 1
+        ) lm ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*)::int AS unread_count
+            FROM messages m2
+            LEFT JOIN message_reads mr ON mr.message_id = m2.id AND mr.user_id = $1
+            WHERE m2.conversation_id = c.id
+              AND m2.is_deleted = false
+              AND m2.sender_id != $1
+              AND (m2.visible_to_user_id IS NULL OR m2.visible_to_user_id = $1)
+              AND mr.message_id IS NULL
+        ) unread_data ON TRUE
         ORDER BY c.updated_at DESC
         LIMIT $2 OFFSET $3
     `
@@ -192,12 +205,11 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		// Fetch users in batch (InternalUserService - no user JWT required)
 		users, err := r.userClient.GetUsersBatch(ctx, uniqueParticipantIDs)
 		if err != nil {
-			log.Warn().Err(err).Int("requested", len(uniqueParticipantIDs)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch failed, using DB fallback for participant names")
+			log.Warn().Err(err).Int("requested", len(uniqueParticipantIDs)).Msg("GetConversations: GetUsersBatch failed, using DB fallback for participant names")
 		} else {
 			for _, user := range users {
 				participantMap[user.ID] = user
 			}
-			log.Info().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Strs("ids", uniqueParticipantIDs).Msg("GetConversations: GetUsersBatch result")
 			if len(users) < len(uniqueParticipantIDs) {
 				log.Warn().Int("requested", len(uniqueParticipantIDs)).Int("fetched", len(users)).Msg("GetUsersBatch returned fewer users than requested, using DB fallback for missing")
 			}
@@ -246,7 +258,6 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 						participant.Username = p.UserID
 					}
 
-					log.Info().Str("conversation_id", conv.Id).Str("participant_user_id", participant.UserId).Str("username", participant.Username).Str("source", participantMapBool(participantMap, p.UserID)).Msg("GetConversations: participant built")
 					conv.Participants = append(conv.Participants, participant)
 				}
 			}
@@ -258,13 +269,6 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 	}
 
 	return conversations, hasNext, nil
-}
-
-func participantMapBool(m map[string]*client.UserInfo, id string) string {
-	if _, ok := m[id]; ok {
-		return "user_service"
-	}
-	return "db_fallback"
 }
 
 func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string, jobID string) (*chatv1.Conversation, bool, error) {
@@ -353,28 +357,42 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 
 	err := r.db.QueryRow(ctx, `
         SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
-               COALESCE(json_agg(json_build_object(
-                   'user_id', cp.user_id,
-                   'username', cp.username
-               )) FILTER (WHERE cp.user_id IS NOT NULL), '[]'::json) as participants,
-               m.content AS last_message_content,
-               m.message_type AS last_message_type,
-               m.created_at AS last_message_time,
-               COALESCE((
-                   SELECT COUNT(*)
-                   FROM messages m2
-                   LEFT JOIN message_reads mr ON mr.message_id = m2.id AND mr.user_id = $2
-                   WHERE m2.conversation_id = c.id
-                     AND m2.is_deleted = false
-                     AND m2.sender_id != $2
-                     AND mr.message_id IS NULL
-               ), 0) AS unread_count
+               COALESCE(cp_data.participants, '[]'::json) AS participants,
+               lm.content AS last_message_content,
+               lm.message_type AS last_message_type,
+               lm.created_at AS last_message_time,
+               COALESCE(unread_data.unread_count, 0) AS unread_count
         FROM conversations c
-        LEFT JOIN conversation_participants cp ON c.id = cp.conversation_id
-        LEFT JOIN messages m ON c.id = m.conversation_id AND m.is_deleted = false
-                         AND m.created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id AND is_deleted = false)
+        INNER JOIN conversation_participants cp_me
+                ON c.id = cp_me.conversation_id AND cp_me.user_id = $2
+        LEFT JOIN LATERAL (
+            SELECT json_agg(json_build_object(
+                'user_id', cp.user_id,
+                'username', cp.username
+            ) ORDER BY cp.user_id) AS participants
+            FROM conversation_participants cp
+            WHERE cp.conversation_id = c.id
+        ) cp_data ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT m.content, m.message_type, m.created_at
+            FROM messages m
+            WHERE m.conversation_id = c.id
+              AND m.is_deleted = false
+              AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $2)
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT 1
+        ) lm ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*)::int AS unread_count
+            FROM messages m2
+            LEFT JOIN message_reads mr ON mr.message_id = m2.id AND mr.user_id = $2
+            WHERE m2.conversation_id = c.id
+              AND m2.is_deleted = false
+              AND m2.sender_id != $2
+              AND (m2.visible_to_user_id IS NULL OR m2.visible_to_user_id = $2)
+              AND mr.message_id IS NULL
+        ) unread_data ON TRUE
         WHERE c.id = $1
-        GROUP BY c.id, c.type, c.created_at, c.updated_at, c.job_id, m.content, m.message_type, m.created_at
     `, convID, currentUserID).Scan(
 		&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull, &participantsJSON,
 		&lastMsgContent, &lastMsgType, &lastMsgTime, &unreadCount,
@@ -431,7 +449,7 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	if len(participantIDs) > 0 {
 		users, err := r.userClient.GetUsersBatch(ctx, participantIDs)
 		if err != nil {
-			log.Warn().Err(err).Strs("participantIDs", participantIDs).Msg("getConversationByID: GetUsersBatch failed, using DB fallback for participant names")
+			log.Warn().Err(err).Int("requested", len(participantIDs)).Msg("getConversationByID: GetUsersBatch failed, using DB fallback for participant names")
 		} else {
 			for _, user := range users {
 				participantMap[user.ID] = user
@@ -539,33 +557,38 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if msg.JobId != "" {
 		jobID = msg.JobId
 	}
+	var visibleTo interface{}
+	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
+		visibleTo = v
+	}
 
 	_, err := r.db.Exec(ctx, `
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
             media_url, media_thumbnail_url, video_share_id,
-            smart_message_type, smart_message_payload, job_id,
+            smart_message_type, smart_message_payload, job_id, visible_to_user_id,
             created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
 		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID,
-		smartMsgType, smartMsgPayload, jobID, createdAt, updatedAt)
+		smartMsgType, smartMsgPayload, jobID, visibleTo, createdAt, updatedAt)
 	return err
 }
 
-func (r *ChatRepository) GetMessages(ctx context.Context, convID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
+func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.video_share_id,
-               m.smart_message_type, m.smart_message_payload, m.job_id,
+               m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
                m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
         LEFT JOIN message_reads mr ON m.id = mr.message_id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
+          AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $4)
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                  m.media_url, m.media_thumbnail_url, m.video_share_id,
-                 m.smart_message_type, m.smart_message_payload, m.job_id,
+                 m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
                  m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
@@ -588,7 +611,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		offset = 0
 	}
 	queryLimit := limit + 1 // fetch one extra to determine HasNext
-	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset)
+	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset, viewerUserID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -604,12 +627,13 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl, videoShareID sql.NullString
 		var smartMsgType, smartMsgPayload, jobID sql.NullString
+		var visibleTo sql.NullString
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
 			&mediaThumbnailUrl, &videoShareID,
-			&smartMsgType, &smartMsgPayload, &jobID,
+			&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
 			&createdAt, &updatedAt, &readBy)
 		if err != nil {
 			return nil, false, err
@@ -643,6 +667,10 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		}
 		if jobID.Valid {
 			msg.JobId = jobID.String
+		}
+		if visibleTo.Valid && strings.TrimSpace(visibleTo.String) != "" {
+			v := strings.TrimSpace(visibleTo.String)
+			msg.VisibleToUserId = &v
 		}
 
 		// Convert string message type to enum
@@ -694,7 +722,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 		// Fetch users in batch
 		users, err := r.userClient.GetUsersBatch(ctx, uniqueSenderIDs)
 		if err != nil {
-			log.Warn().Err(err).Strs("senderIDs", uniqueSenderIDs).Msg("GetMessages: GetUsersBatch failed, sender display will use ID fallback")
+			log.Warn().Err(err).Int("requested", len(uniqueSenderIDs)).Msg("GetMessages: GetUsersBatch failed, sender display will use ID fallback")
 		} else {
 			for _, user := range users {
 				senderMap[user.ID] = user
@@ -719,6 +747,131 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID string, paginat
 	}
 
 	return messages, hasNext, nil
+}
+
+// UpdateSmartMessagePayloadMerge shallow-merges mergeJSON into smart_message_payload for a SMART row.
+func (r *ChatRepository) UpdateSmartMessagePayloadMerge(ctx context.Context, conversationID, messageID, mergeJSON string) error {
+	var probe map[string]interface{}
+	if err := json.Unmarshal([]byte(mergeJSON), &probe); err != nil {
+		return fmt.Errorf("merge_json must be valid JSON: %w", err)
+	}
+	if probe == nil {
+		return errors.New("merge_json must be a JSON object")
+	}
+
+	cmd, err := r.db.Exec(ctx, `
+		UPDATE messages SET
+			smart_message_payload = COALESCE(smart_message_payload, '{}'::jsonb) || $1::jsonb,
+			updated_at = NOW()
+		WHERE id = $2::uuid AND conversation_id = $3::uuid
+		  AND is_deleted = false
+		  AND message_type = 'MESSAGE_TYPE_SMART'
+	`, mergeJSON, messageID, conversationID)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrSmartMessagePayloadUpdateNotFound
+	}
+	return nil
+}
+
+// GetMessageByID returns a single message with read_by and sender summary (no visibility filter; internal use).
+func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, messageID string) (*chatv1.Message, error) {
+	row := r.db.QueryRow(ctx, `
+		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		       m.media_url, m.media_thumbnail_url, m.video_share_id,
+		       m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		       m.created_at, m.updated_at,
+		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
+		FROM messages m
+		LEFT JOIN message_reads mr ON m.id = mr.message_id
+		WHERE m.id = $1::uuid AND m.conversation_id = $2::uuid AND m.is_deleted = false
+		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		         m.media_url, m.media_thumbnail_url, m.video_share_id,
+		         m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		         m.created_at, m.updated_at
+	`, messageID, conversationID)
+
+	var msg chatv1.Message
+	var readBy []string
+	var messageTypeStr string
+	var createdAt, updatedAt time.Time
+	var mediaURL, mediaThumbnailURL, videoShareID sql.NullString
+	var smartMsgType, smartMsgPayload, jobID sql.NullString
+	var visibleTo sql.NullString
+	var content sql.NullString
+
+	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
+		&content, &messageTypeStr, &mediaURL,
+		&mediaThumbnailURL, &videoShareID,
+		&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
+		&createdAt, &updatedAt, &readBy); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	if content.Valid {
+		msg.Content = content.String
+	}
+	if mediaURL.Valid {
+		msg.MediaUrl = mediaURL.String
+	}
+	if mediaThumbnailURL.Valid {
+		msg.MediaThumbnailUrl = mediaThumbnailURL.String
+	}
+	if videoShareID.Valid {
+		msg.VideoShareId = videoShareID.String
+	}
+	if smartMsgType.Valid {
+		msg.SmartMessageType = smartMsgType.String
+	}
+	if smartMsgPayload.Valid {
+		msg.SmartMessagePayload = smartMsgPayload.String
+	}
+	if jobID.Valid {
+		msg.JobId = jobID.String
+	}
+	if visibleTo.Valid && strings.TrimSpace(visibleTo.String) != "" {
+		v := strings.TrimSpace(visibleTo.String)
+		msg.VisibleToUserId = &v
+	}
+
+	switch messageTypeStr {
+	case "MESSAGE_TYPE_TEXT":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
+	case "MESSAGE_TYPE_IMAGE":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_IMAGE
+	case "MESSAGE_TYPE_VIDEO":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO
+	case "MESSAGE_TYPE_VIDEO_SHARE":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE
+	case "MESSAGE_TYPE_DOCUMENT":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
+	case "MESSAGE_TYPE_LOCATION":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_LOCATION
+	case "MESSAGE_TYPE_SMART":
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
+	default:
+		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
+	}
+
+	msg.CreatedAt = createdAt.UnixMilli()
+	msg.UpdatedAt = updatedAt.UnixMilli()
+	msg.ReadBy = readBy
+
+	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
+		msg.Sender = &chatv1.UserSummary{
+			Id:       msg.SenderId,
+			Username: userInfo.Username,
+		}
+	} else {
+		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
+	}
+
+	return &msg, nil
 }
 
 func (r *ChatRepository) ListConversationSharedVideos(
@@ -872,6 +1025,7 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 			WHERE m.conversation_id = $1::uuid
 			  AND m.is_deleted = false
 			  AND m.sender_id != $2
+			  AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $2)
 			  AND mr.message_id IS NULL
 		`, convID, userID)
 		if err != nil {
@@ -896,6 +1050,7 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 			WHERE m.conversation_id = $1::uuid
 			  AND m.is_deleted = false
 			  AND m.sender_id != $3
+			  AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $3)
 			  AND m.created_at <= t.created_at
 			  AND mr.message_id IS NULL
 		`, convID, msgID, userID)
@@ -1002,6 +1157,7 @@ func (r *ChatRepository) GetUnreadCounts(ctx context.Context, userID string) (ma
 		INNER JOIN conversation_participants cp ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
 		WHERE m.is_deleted = false 
 		  AND m.sender_id != $1
+		  AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $1)
 		  AND mr.message_id IS NULL
 		GROUP BY m.conversation_id
 	`, userID)

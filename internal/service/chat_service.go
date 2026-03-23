@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -265,10 +266,14 @@ func (svc *ChatService) ConfirmMediaUpload(ctx context.Context, userID, uploadID
 func (svc *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map[string]int32, error) {
 	// Try to get from Redis cache first
 	cacheKey := fmt.Sprintf("%s:unread_counts:%s", svc.cfg.Redis.KeyPrefix, userID)
+	const emptySentinelField = "__empty__"
 	cached, err := svc.redis.HGetAll(ctx, cacheKey).Result()
 	if err == nil && len(cached) > 0 {
 		result := make(map[string]int32)
 		for convID, countStr := range cached {
+			if convID == emptySentinelField {
+				continue
+			}
 			var count int32
 			fmt.Sscanf(countStr, "%d", &count)
 			result[convID] = count
@@ -282,17 +287,20 @@ func (svc *ChatService) GetUnreadCounts(ctx context.Context, userID string) (map
 		return nil, err
 	}
 
-	// Cache the results in Redis (expire after 5 minutes)
-	if len(counts) > 0 {
-		pipe := svc.redis.Pipeline()
+	// Cache the results in Redis (expire after 5 minutes), including the zero-unread case
+	// so empty inboxes don't hammer Postgres on every refresh.
+	pipe := svc.redis.Pipeline()
+	if len(counts) == 0 {
+		pipe.HSet(ctx, cacheKey, emptySentinelField, 0)
+	} else {
 		for convID, count := range counts {
 			pipe.HSet(ctx, cacheKey, convID, count)
 		}
-		pipe.Expire(ctx, cacheKey, 5*time.Minute)
-		if _, err := pipe.Exec(ctx); err != nil {
-			// Cache write failed; return fresh counts but don't fail the request
-			return counts, nil
-		}
+	}
+	pipe.Expire(ctx, cacheKey, 5*time.Minute)
+	if _, err := pipe.Exec(ctx); err != nil {
+		// Cache write failed; return fresh counts but don't fail the request
+		return counts, nil
 	}
 
 	return counts, nil
@@ -309,21 +317,51 @@ func (svc *ChatService) InvalidateUnreadCounts(ctx context.Context, userID strin
 // the key expires and FCM will be sent. Refreshed periodically while MessageStream is active.
 const presenceTTL = 45 * time.Second
 
-// SetUserOnlineStatus caches user online status in Redis
-func (svc *ChatService) SetUserOnlineStatus(ctx context.Context, userID string, isOnline bool) error {
-	key := fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
-	if isOnline {
-		return svc.redis.Set(ctx, key, "online", presenceTTL).Err()
-	}
-	return svc.redis.Del(ctx, key).Err()
+func (svc *ChatService) presenceSessionKey(userID string) string {
+	return fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
 }
 
-// GetUserOnlineStatus gets user online status from Redis cache
+// SetUserOnlineStatus heartbeats one active chat stream session for the user.
+// Presence is tracked per-session so multiple devices/replicas don't clobber each other.
+func (svc *ChatService) SetUserOnlineStatus(ctx context.Context, userID, sessionID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	key := svc.presenceSessionKey(userID)
+	nowMs := time.Now().UnixMilli()
+	pipe := svc.redis.Pipeline()
+	pipe.ZAdd(ctx, key, redis.Z{Score: float64(nowMs), Member: sessionID})
+	pipe.Expire(ctx, key, presenceTTL*2)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// ClearUserOnlineStatus removes one active chat stream session for the user.
+func (svc *ChatService) ClearUserOnlineStatus(ctx context.Context, userID, sessionID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	key := svc.presenceSessionKey(userID)
+	pipe := svc.redis.Pipeline()
+	pipe.ZRem(ctx, key, sessionID)
+	pipe.Expire(ctx, key, presenceTTL*2)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// GetUserOnlineStatus reports whether the user has any non-stale active chat stream session.
 func (svc *ChatService) GetUserOnlineStatus(ctx context.Context, userID string) (bool, error) {
-	key := fmt.Sprintf("%s:user:status:%s", svc.cfg.Redis.KeyPrefix, userID)
-	val, err := svc.redis.Get(ctx, key).Result()
-	if err == redis.Nil {
+	if strings.TrimSpace(userID) == "" {
 		return false, nil
 	}
-	return val == "online", err
+	key := svc.presenceSessionKey(userID)
+	cutoffMs := time.Now().Add(-presenceTTL).UnixMilli()
+	pipe := svc.redis.Pipeline()
+	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(cutoffMs, 10))
+	countCmd := pipe.ZCard(ctx, key)
+	pipe.Expire(ctx, key, presenceTTL*2)
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return false, err
+	}
+	return countCmd.Val() > 0, nil
 }

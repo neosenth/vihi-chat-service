@@ -24,8 +24,8 @@ type Config struct {
 
 // NATSConfig holds NATS configuration for publishing chat events
 type NATSConfig struct {
-	Servers         []string
-	AuthToken       string
+	Servers           []string
+	AuthToken         string
 	SubjectChatEvents string
 }
 
@@ -133,8 +133,8 @@ func Load() (*Config, error) {
 			UploadExpiry:    getEnvDuration("S3_UPLOAD_EXPIRY", 24*time.Hour),
 		},
 		NATS: NATSConfig{
-			Servers:         getEnvSlice("NATS_SERVERS", []string{"nats://localhost:4222"}),
-			AuthToken:       getEnv("NATS_AUTH_TOKEN", ""),
+			Servers:           getEnvSlice("NATS_SERVERS", []string{"nats://localhost:4222"}),
+			AuthToken:         getEnv("NATS_AUTH_TOKEN", ""),
 			SubjectChatEvents: getEnv("NATS_SUBJECT_CHAT_EVENTS", "vihi.chat.events.v1"),
 		},
 		Service: ServiceConfig{
@@ -143,8 +143,9 @@ func Load() (*Config, error) {
 			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
 			ServiceName:     getEnv("SERVICE_NAME", "chat-service"),
 			InternalEndpoints: map[string]bool{
-				"/chat.v1.InternalChatService/GetOrCreateConversationInternal": true,
-				"/chat.v1.InternalChatService/SendMessageInternal":             true,
+				"/chat.v1.InternalChatService/GetOrCreateConversationInternal":   true,
+				"/chat.v1.InternalChatService/SendMessageInternal":               true,
+				"/chat.v1.InternalChatService/UpdateSmartMessagePayloadInternal": true,
 			},
 			MediaAuthSecret: getEnv("MEDIA_CDN_AUTH_SECRET", ""),
 			MediaCDNDomain:  getEnv("MEDIA_CDN_DOMAIN", ""),

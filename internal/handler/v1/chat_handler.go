@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,76 @@ func userIDFromContext(ctx context.Context) (string, error) {
 		return "", connect.NewError(connect.CodeUnauthenticated, errors.New("authentication required"))
 	}
 	return userID, nil
+}
+
+func allowedMediaHost(rawDomain string) string {
+	trimmed := strings.TrimSpace(rawDomain)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(parsed.Host))
+}
+
+func validateCDNURL(raw string, expectedHost string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	return host != "" && host == expectedHost
+}
+
+func validateGeoURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "geo" {
+		return false
+	}
+	return strings.TrimSpace(parsed.Opaque) != "" || strings.TrimSpace(parsed.Path) != ""
+}
+
+func validateMessageMediaURLs(msgType chatv1.MessageType, mediaURL, thumbURL, cdnDomain string) error {
+	expectedHost := allowedMediaHost(cdnDomain)
+	switch msgType {
+	case chatv1.MessageType_MESSAGE_TYPE_IMAGE,
+		chatv1.MessageType_MESSAGE_TYPE_VIDEO,
+		chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
+		if strings.TrimSpace(mediaURL) == "" {
+			return errors.New("media_url required for media message")
+		}
+		if expectedHost == "" || !validateCDNURL(mediaURL, expectedHost) {
+			return errors.New("media_url must use the configured media CDN")
+		}
+		if strings.TrimSpace(thumbURL) != "" && !validateCDNURL(thumbURL, expectedHost) {
+			return errors.New("media_thumbnail_url must use the configured media CDN")
+		}
+	case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
+		if strings.TrimSpace(mediaURL) == "" || !validateGeoURL(mediaURL) {
+			return errors.New("location messages require a valid geo media_url")
+		}
+		if strings.TrimSpace(thumbURL) != "" && (expectedHost == "" || !validateCDNURL(thumbURL, expectedHost)) {
+			return errors.New("location thumbnail must use the configured media CDN")
+		}
+	case chatv1.MessageType_MESSAGE_TYPE_TEXT,
+		chatv1.MessageType_MESSAGE_TYPE_SMART,
+		chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+		if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(thumbURL) != "" {
+			return errors.New("message type does not allow media URLs")
+		}
+	}
+	return nil
 }
 
 // user_id from gateway (X-User-ID) is the only stable identifier; we do not resolve username.
@@ -192,6 +263,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	if len(mediaURL) > maxURLLen || len(thumbURL) > maxURLLen {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("media URL too long"))
 	}
+	if err := validateMessageMediaURLs(msgType, mediaURL, thumbURL, h.cfg.Service.MediaCDNDomain); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 
 	// Video share: require valid video_share_id (UUID) when type is VIDEO_SHARE
 	videoShareID := strings.TrimSpace(req.Msg.GetVideoShareId())
@@ -214,6 +288,31 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 	}
 
+	participants, pErr := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
+	if pErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", pErr))
+	}
+	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+	visibleTo := strings.TrimSpace(req.Msg.GetVisibleToUserId())
+	if visibleTo != "" {
+		if _, err := uuid.Parse(visibleTo); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must be a valid UUID"))
+		}
+		okVis := false
+		for _, p := range participants {
+			if p == visibleTo {
+				okVis = true
+				break
+			}
+		}
+		if !okVis {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must be a conversation participant"))
+		}
+	}
+	if targetRecipientID != "" && visibleTo != "" && targetRecipientID != visibleTo {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must match X-Target-User-ID when both are set"))
+	}
+
 	now := time.Now().UnixMilli()
 	msg := &chatv1.Message{
 		Id:                uuid.New().String(),
@@ -233,15 +332,18 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		msg.SmartMessagePayload = req.Msg.GetSmartMessagePayload()
 		msg.JobId = strings.TrimSpace(req.Msg.GetJobId())
 	}
+	if visibleTo != "" {
+		v := visibleTo
+		msg.VisibleToUserId = &v
+	}
 
 	// Log media message details
 	if msg.MediaUrl != "" {
 		log.Info().
 			Str("message_id", msg.Id).
-			Str("media_url", msg.MediaUrl).
-			Str("thumbnail_url", msg.MediaThumbnailUrl).
 			Str("message_type", msgType.String()).
-			Msg("📤 Sending media message")
+			Bool("has_thumbnail", msg.MediaThumbnailUrl != "").
+			Msg("Sending media message")
 	}
 
 	if err := h.repo.CreateMessage(ctx, msg); err != nil {
@@ -274,11 +376,8 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 	}
 
-	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
-
-	// Get conversation participants and send message only to intended recipients
-	participants, err := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
-	if err == nil {
+	// Send realtime / push only to intended recipients (target header + optional visibility scope).
+	if len(participants) > 0 {
 		if targetRecipientID != "" {
 			isValidTarget := false
 			for _, participantID := range participants {
@@ -327,6 +426,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				if targetRecipientID != "" && participantID != targetRecipientID {
 					continue
 				}
+				if visibleTo != "" && participantID != visibleTo {
+					continue
+				}
 				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
 					// Only publish to NATS when recipient is offline (notification service will send push).
@@ -367,7 +469,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 		h.bridge.PublishToUsers(ctx, recipientIDs, event)
 	} else {
-		if targetRecipientID != "" {
+		if targetRecipientID != "" || visibleTo != "" {
 			// Security: for recipient-targeted internal sends, never fallback to broadcast.
 			return nil, connect.NewError(connect.CodeUnavailable, errors.New("unable to resolve recipients for targeted send"))
 		}
@@ -383,14 +485,15 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	h.repo.UpdateConversationLastMessage(ctx, req.Msg.GetConversationId(), msg)
 
 	// Invalidate unread-count cache for recipients so GetUnreadCounts shows the new message
-	if recipients, _ := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId()); recipients != nil {
-		for _, participantID := range recipients {
-			if participantID != userID {
-				if targetRecipientID != "" && participantID != targetRecipientID {
-					continue
-				}
-				_ = h.service.InvalidateUnreadCounts(ctx, participantID)
+	for _, participantID := range participants {
+		if participantID != userID {
+			if targetRecipientID != "" && participantID != targetRecipientID {
+				continue
 			}
+			if visibleTo != "" && participantID != visibleTo {
+				continue
+			}
+			_ = h.service.InvalidateUnreadCounts(ctx, participantID)
 		}
 	}
 
@@ -409,7 +512,7 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	if !ok {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
 	}
-	messages, hasNext, err := h.repo.GetMessages(ctx, req.Msg.GetConversationId(), req.Msg.GetPagination())
+	messages, hasNext, err := h.repo.GetMessages(ctx, req.Msg.GetConversationId(), userID, req.Msg.GetPagination())
 	if err != nil {
 		return nil, err
 	}
@@ -432,6 +535,61 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	cookie := fmt.Sprintf("vihi_media_token=%s; Path=/; Max-Age=21600; Secure; SameSite=None", token)
 	resp.Header().Set("Set-Cookie", cookie)
 	return resp, nil
+}
+
+// UpdateSmartMessagePayload merges merge_json into an existing SMART message row and emits MessageUpdated to viewers.
+// Called from InternalChatService only (see InternalChatHandler).
+func (h *ChatHandler) UpdateSmartMessagePayload(ctx context.Context, req *connect.Request[chatv1.UpdateSmartMessagePayloadRequest]) (*connect.Response[chatv1.UpdateSmartMessagePayloadResponse], error) {
+	convID := strings.TrimSpace(req.Msg.GetConversationId())
+	msgID := strings.TrimSpace(req.Msg.GetMessageId())
+	merge := strings.TrimSpace(req.Msg.GetMergeJson())
+	if convID == "" || msgID == "" || merge == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id, message_id, and merge_json are required"))
+	}
+	if _, err := uuid.Parse(convID); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id must be a valid UUID"))
+	}
+	if _, err := uuid.Parse(msgID); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("message_id must be a valid UUID"))
+	}
+
+	if err := h.repo.UpdateSmartMessagePayloadMerge(ctx, convID, msgID, merge); err != nil {
+		if errors.Is(err, repository.ErrSmartMessagePayloadUpdateNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, err)
+		}
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+
+	msg, err := h.repo.GetMessageByID(ctx, convID, msgID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("load message: %w", err))
+	}
+	if msg == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("message not found"))
+	}
+
+	participants, err := h.repo.GetConversationParticipants(ctx, convID)
+	if err == nil && len(participants) > 0 {
+		visibleStr := ""
+		if msg.VisibleToUserId != nil {
+			visibleStr = strings.TrimSpace(*msg.VisibleToUserId)
+		}
+		recipientIDs := make([]string, 0, len(participants))
+		for _, p := range participants {
+			if visibleStr != "" && p != visibleStr {
+				continue
+			}
+			recipientIDs = append(recipientIDs, p)
+		}
+		event := &chatv1.ChatEvent{
+			Event: &chatv1.ChatEvent_MessageUpdated{
+				MessageUpdated: &chatv1.MessageUpdated{Message: msg},
+			},
+		}
+		h.bridge.PublishToUsers(ctx, recipientIDs, event)
+	}
+
+	return connect.NewResponse(&chatv1.UpdateSmartMessagePayloadResponse{Message: msg}), nil
 }
 
 func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedVideosRequest]) (*connect.Response[chatv1.ListConversationSharedVideosResponse], error) {
@@ -576,8 +734,9 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 	}
 	clientID := uuid.New().String()
 
-	// Update user online status in Redis (short TTL; refreshed below while stream is active)
-	h.service.SetUserOnlineStatus(ctx, userID, true)
+	wasOnline, _ := h.service.GetUserOnlineStatus(ctx, userID)
+	// Heartbeat this stream session in Redis (works across multiple devices/replicas).
+	_ = h.service.SetUserOnlineStatus(ctx, userID, clientID)
 
 	// Refresh presence periodically so key doesn't expire while stream is active. Stop when stream closes.
 	presenceStop := make(chan struct{})
@@ -590,22 +749,24 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 			case <-presenceStop:
 				return
 			case <-ticker.C:
-				_ = h.service.SetUserOnlineStatus(ctx, userID, true)
+				_ = h.service.SetUserOnlineStatus(ctx, userID, clientID)
 			}
 		}
 	}()
 
-	// Broadcast user came online to contacts only
-	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
-		h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
-			Event: &chatv1.ChatEvent_Presence{
-				Presence: &chatv1.UserPresence{
-					UserId:     userID,
-					IsOnline:   true,
-					LastSeenAt: time.Now().UnixMilli(),
+	// Broadcast user came online to contacts only when this is the first active session.
+	if !wasOnline {
+		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
+			h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_Presence{
+					Presence: &chatv1.UserPresence{
+						UserId:     userID,
+						IsOnline:   true,
+						LastSeenAt: time.Now().UnixMilli(),
+					},
 				},
-			},
-		})
+			})
+		}
 	}
 
 	// Register client with hub and start the outbound send loop.
@@ -638,10 +799,9 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		// We must detach it to allow our cleanup database/Redis/NATS calls to succeed.
 		detachedCtx := context.WithoutCancel(ctx)
 
-		// Only broadcast offline if they have no other stream sessions open on this node.
-		if !h.hub.IsOnline(userID) {
-			h.service.SetUserOnlineStatus(detachedCtx, userID, false)
-
+		_ = h.service.ClearUserOnlineStatus(detachedCtx, userID, clientID)
+		// Broadcast offline only when all sessions across all replicas are gone.
+		if stillOnline, err := h.service.GetUserOnlineStatus(detachedCtx, userID); err == nil && !stillOnline {
 			if contactIDs, err := h.repo.GetConversationContactIDs(detachedCtx, userID); err == nil && len(contactIDs) > 0 {
 				h.bridge.PublishToUsers(detachedCtx, contactIDs, &chatv1.ChatEvent{
 					Event: &chatv1.ChatEvent_Presence{
@@ -656,20 +816,17 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		}
 	}()
 
-	// Send a presence snapshot to the newly connected user.
-	// This prevents UIs from showing everyone as "Offline" until someone toggles presence.
-	// Only send presence of users who are in the connected user's contacts.
+	// Send a presence snapshot to the newly connected user using Redis-backed global presence.
 	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil {
-		contactSet := make(map[string]bool, len(contactIDs))
-		for _, cx := range contactIDs {
-			contactSet[cx] = true
-		}
-
-		for _, uid := range h.hub.OnlineUserIDs() {
-			if uid == "" || uid == userID || !contactSet[uid] {
+		for _, uid := range contactIDs {
+			if uid == "" || uid == userID {
 				continue
 			}
-			h.bridge.PublishToUsers(ctx, []string{userID}, &chatv1.ChatEvent{
+			online, statusErr := h.service.GetUserOnlineStatus(ctx, uid)
+			if statusErr != nil || !online {
+				continue
+			}
+			h.hub.SendToUser(userID, &chatv1.ChatEvent{
 				Event: &chatv1.ChatEvent_Presence{
 					Presence: &chatv1.UserPresence{
 						UserId:     uid,
@@ -691,30 +848,36 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		// Handle different event types
 		switch e := event.Event.(type) {
 		case *chatv1.ChatEvent_Typing:
-			// Broadcast typing indicator to conversation participants
-			participants, err := h.repo.GetConversationParticipants(ctx, e.Typing.ConversationId)
-			if err == nil {
-				var recipientIDs []string
-				for _, participantID := range participants {
-					if participantID != userID {
-						recipientIDs = append(recipientIDs, participantID)
-					}
-				}
-				h.bridge.PublishToUsers(ctx, recipientIDs, event)
+			conversationID := strings.TrimSpace(e.Typing.GetConversationId())
+			if conversationID == "" {
+				continue
 			}
+			ok, err := h.repo.IsParticipant(ctx, conversationID, userID)
+			if err != nil || !ok {
+				continue
+			}
+			participants, err := h.repo.GetConversationParticipants(ctx, conversationID)
+			if err != nil {
+				continue
+			}
+			var recipientIDs []string
+			for _, participantID := range participants {
+				if participantID != userID {
+					recipientIDs = append(recipientIDs, participantID)
+				}
+			}
+			h.bridge.PublishToUsers(ctx, recipientIDs, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_Typing{
+					Typing: &chatv1.TypingIndicator{
+						ConversationId: conversationID,
+						UserId:         userID,
+						IsTyping:       e.Typing.GetIsTyping(),
+					},
+				},
+			})
 		case *chatv1.ChatEvent_MessageRead:
-			// Handle read receipt - already handled by MarkAsRead endpoint
-			// Just broadcast to conversation participants
-			participants, err := h.repo.GetConversationParticipants(ctx, e.MessageRead.ConversationId)
-			if err == nil {
-				var recipientIDs []string
-				for _, participantID := range participants {
-					if participantID != userID {
-						recipientIDs = append(recipientIDs, participantID)
-					}
-				}
-				h.bridge.PublishToUsers(ctx, recipientIDs, event)
-			}
+			// Ignore client-sent read receipts. MarkAsRead is the authoritative, authenticated path.
+			_ = e
 		default:
 			// Other events
 		}

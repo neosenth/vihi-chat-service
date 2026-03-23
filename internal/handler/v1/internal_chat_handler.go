@@ -15,11 +15,14 @@ import (
 
 // Procedure paths for internal RPCs (used by config.InternalEndpoints and auth).
 const (
-	InternalGetOrCreateConversationProcedure = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
-	InternalSendMessageProcedure             = "/chat.v1.InternalChatService/SendMessageInternal"
+	InternalGetOrCreateConversationProcedure   = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
+	InternalSendMessageProcedure               = "/chat.v1.InternalChatService/SendMessageInternal"
+	InternalUpdateSmartMessagePayloadProcedure = "/chat.v1.InternalChatService/UpdateSmartMessagePayloadInternal"
 
 	HeaderActingUserID = "X-Acting-User-ID"
 	HeaderTargetUserID = "X-Target-User-ID"
+
+	allowedSmartPayloadCallerService = "job-service"
 )
 
 var _ chatv1connect.InternalChatServiceHandler = (*InternalChatHandler)(nil)
@@ -74,4 +77,15 @@ func (h *InternalChatHandler) SendMessageInternal(
 
 	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
 	return h.chatHandler.SendMessage(ctx, req)
+}
+
+func (h *InternalChatHandler) UpdateSmartMessagePayloadInternal(
+	ctx context.Context,
+	req *connect.Request[chatv1.UpdateSmartMessagePayloadRequest],
+) (*connect.Response[chatv1.UpdateSmartMessagePayloadResponse], error) {
+	caller := strings.TrimSpace(req.Header().Get(middleware.HeaderServiceName))
+	if caller != allowedSmartPayloadCallerService {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only job-service may update smart message payloads"))
+	}
+	return h.chatHandler.UpdateSmartMessagePayload(ctx, req)
 }

@@ -47,11 +47,65 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	}
 }
 
+func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
+	switch messageTypeStr {
+	case "MESSAGE_TYPE_TEXT":
+		return chatv1.MessageType_MESSAGE_TYPE_TEXT
+	case "MESSAGE_TYPE_IMAGE":
+		return chatv1.MessageType_MESSAGE_TYPE_IMAGE
+	case "MESSAGE_TYPE_VIDEO":
+		return chatv1.MessageType_MESSAGE_TYPE_VIDEO
+	case "MESSAGE_TYPE_VIDEO_SHARE":
+		return chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE
+	case "MESSAGE_TYPE_DOCUMENT":
+		return chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
+	case "MESSAGE_TYPE_LOCATION":
+		return chatv1.MessageType_MESSAGE_TYPE_LOCATION
+	case "MESSAGE_TYPE_SMART":
+		return chatv1.MessageType_MESSAGE_TYPE_SMART
+	default:
+		return chatv1.MessageType_MESSAGE_TYPE_TEXT
+	}
+}
+
+func messagePreviewText(content, messageTypeStr string) string {
+	trimmed := strings.TrimSpace(content)
+	if trimmed != "" {
+		return trimmed
+	}
+	switch messageTypeFromString(messageTypeStr) {
+	case chatv1.MessageType_MESSAGE_TYPE_IMAGE:
+		return "sent a photo"
+	case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+		return "sent a video"
+	case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
+		return "sent a document"
+	case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
+		return "shared a location"
+	case chatv1.MessageType_MESSAGE_TYPE_SMART:
+		return "sent an update"
+	default:
+		return "sent a message"
+	}
+}
+
+func decodeMediaMetadata(raw []byte) map[string]string {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "" || strings.TrimSpace(string(raw)) == "null" {
+		return map[string]string{}
+	}
+	var out map[string]string
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return map[string]string{}
+	}
+	return out
+}
+
 func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at, c.job_id,
                COALESCE(cp_data.participants, '[]'::json) AS participants,
                lm.content AS last_message_content,
+               lm.message_type AS last_message_type,
                lm.created_at AS last_message_time,
                COALESCE(unread_data.unread_count, 0) AS unread_count
         FROM conversations c
@@ -69,7 +123,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
             WHERE cp.conversation_id = c.id
         ) cp_data ON TRUE
         LEFT JOIN LATERAL (
-            SELECT m.content, m.created_at
+            SELECT m.content, m.message_type, m.created_at
             FROM messages m
             WHERE m.conversation_id = c.id
               AND m.is_deleted = false
@@ -126,6 +180,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		var conv chatv1.Conversation
 		var participantsJSON []byte
 		var lastMsgContent sql.NullString
+		var lastMsgType sql.NullString
 		var unreadCount int32
 		var typeStr string
 		var jobIDNull sql.NullString
@@ -134,7 +189,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 
 		err := rows.Scan(
 			&conv.Id, &typeStr, &createdAt, &updatedAt, &jobIDNull,
-			&participantsJSON, &lastMsgContent, &lastMsgTime, &unreadCount,
+			&participantsJSON, &lastMsgContent, &lastMsgType, &lastMsgTime, &unreadCount,
 		)
 
 		if err != nil {
@@ -160,10 +215,11 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 
 		conv.UnreadCount = int32(unreadCount)
 
-		// Set last message content if available
-		if lastMsgContent.Valid {
+		// Set last message preview if available.
+		if lastMsgContent.Valid || lastMsgType.Valid {
 			conv.LastMessage = &chatv1.Message{
-				Content: lastMsgContent.String,
+				Content:     messagePreviewText(lastMsgContent.String, lastMsgType.String),
+				MessageType: messageTypeFromString(lastMsgType.String),
 			}
 			if lastMsgTime.Valid {
 				conv.LastMessage.CreatedAt = lastMsgTime.Time.UnixMilli()
@@ -407,10 +463,11 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	conv.UpdatedAt = updatedAt.UnixMilli()
 	conv.UnreadCount = unreadCount
 
-	// Populate last message if available
-	if lastMsgContent.Valid {
+	// Populate last message if available.
+	if lastMsgContent.Valid || lastMsgType.Valid {
 		conv.LastMessage = &chatv1.Message{
-			Content: lastMsgContent.String,
+			Content:     messagePreviewText(lastMsgContent.String, lastMsgType.String),
+			MessageType: messageTypeFromString(lastMsgType.String),
 		}
 		if lastMsgTime.Valid {
 			conv.LastMessage.CreatedAt = lastMsgTime.Time.UnixMilli()
@@ -561,17 +618,25 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
 		visibleTo = v
 	}
+	mediaMetadata := msg.GetMediaMetadata()
+	if mediaMetadata == nil {
+		mediaMetadata = map[string]string{}
+	}
+	mediaMetadataJSON, err := json.Marshal(mediaMetadata)
+	if err != nil {
+		return err
+	}
 
-	_, err := r.db.Exec(ctx, `
+	_, err = r.db.Exec(ctx, `
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
             media_url, media_thumbnail_url, video_share_id,
-            smart_message_type, smart_message_payload, job_id, visible_to_user_id,
+            media_metadata, smart_message_type, smart_message_payload, job_id, visible_to_user_id,
             created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
 		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID,
-		smartMsgType, smartMsgPayload, jobID, visibleTo, createdAt, updatedAt)
+		mediaMetadataJSON, smartMsgType, smartMsgPayload, jobID, visibleTo, createdAt, updatedAt)
 	return err
 }
 
@@ -579,7 +644,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.video_share_id,
-               m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+               m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
                m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
@@ -588,7 +653,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
           AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $4)
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                  m.media_url, m.media_thumbnail_url, m.video_share_id,
-                 m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+                 m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
                  m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
@@ -626,13 +691,14 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl, videoShareID sql.NullString
+		var mediaMetadataRaw []byte
 		var smartMsgType, smartMsgPayload, jobID sql.NullString
 		var visibleTo sql.NullString
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &videoShareID,
+			&mediaThumbnailUrl, &videoShareID, &mediaMetadataRaw,
 			&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
 			&createdAt, &updatedAt, &readBy)
 		if err != nil {
@@ -659,6 +725,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		if videoShareID.Valid {
 			msg.VideoShareId = videoShareID.String
 		}
+		msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 		if smartMsgType.Valid {
 			msg.SmartMessageType = smartMsgType.String
 		}
@@ -673,25 +740,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 			msg.VisibleToUserId = &v
 		}
 
-		// Convert string message type to enum
-		switch messageTypeStr {
-		case "MESSAGE_TYPE_TEXT":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
-		case "MESSAGE_TYPE_IMAGE":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_IMAGE
-		case "MESSAGE_TYPE_VIDEO":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO
-		case "MESSAGE_TYPE_VIDEO_SHARE":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE
-		case "MESSAGE_TYPE_DOCUMENT":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
-		case "MESSAGE_TYPE_LOCATION":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_LOCATION
-		case "MESSAGE_TYPE_SMART":
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
-		default:
-			msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
-		}
+		msg.MessageType = messageTypeFromString(messageTypeStr)
 
 		// Convert timestamps to Unix milliseconds
 		msg.CreatedAt = createdAt.UnixMilli()
@@ -781,14 +830,14 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	row := r.db.QueryRow(ctx, `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
 		       m.media_url, m.media_thumbnail_url, m.video_share_id,
-		       m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		       m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
 		       m.created_at, m.updated_at,
 		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
 		FROM messages m
 		LEFT JOIN message_reads mr ON m.id = mr.message_id
 		WHERE m.id = $1::uuid AND m.conversation_id = $2::uuid AND m.is_deleted = false
 		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		         m.media_url, m.media_thumbnail_url, m.video_share_id,
+		         m.media_url, m.media_thumbnail_url, m.video_share_id, m.media_metadata,
 		         m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
 		         m.created_at, m.updated_at
 	`, messageID, conversationID)
@@ -798,13 +847,14 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
 	var mediaURL, mediaThumbnailURL, videoShareID sql.NullString
+	var mediaMetadataRaw []byte
 	var smartMsgType, smartMsgPayload, jobID sql.NullString
 	var visibleTo sql.NullString
 	var content sql.NullString
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
-		&mediaThumbnailURL, &videoShareID,
+		&mediaThumbnailURL, &videoShareID, &mediaMetadataRaw,
 		&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
 		&createdAt, &updatedAt, &readBy); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -825,6 +875,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	if videoShareID.Valid {
 		msg.VideoShareId = videoShareID.String
 	}
+	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 	if smartMsgType.Valid {
 		msg.SmartMessageType = smartMsgType.String
 	}
@@ -839,24 +890,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		msg.VisibleToUserId = &v
 	}
 
-	switch messageTypeStr {
-	case "MESSAGE_TYPE_TEXT":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
-	case "MESSAGE_TYPE_IMAGE":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_IMAGE
-	case "MESSAGE_TYPE_VIDEO":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO
-	case "MESSAGE_TYPE_VIDEO_SHARE":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE
-	case "MESSAGE_TYPE_DOCUMENT":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
-	case "MESSAGE_TYPE_LOCATION":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_LOCATION
-	case "MESSAGE_TYPE_SMART":
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
-	default:
-		msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_TEXT
-	}
+	msg.MessageType = messageTypeFromString(messageTypeStr)
 
 	msg.CreatedAt = createdAt.UnixMilli()
 	msg.UpdatedAt = updatedAt.UnixMilli()

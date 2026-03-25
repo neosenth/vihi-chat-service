@@ -887,6 +887,23 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 					},
 				},
 			})
+		case *chatv1.ChatEvent_Ping:
+			pong := &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_Pong{
+					Pong: &chatv1.Pong{
+						ClientTimeMs: e.Ping.GetClientTimeMs(),
+						ServerTimeMs: time.Now().UnixMilli(),
+					},
+				},
+			}
+			select {
+			case client.Send <- pong:
+			default:
+				log.Warn().Str("user_id", userID).Msg("dropping pong: client send buffer full")
+			}
+		case *chatv1.ChatEvent_Pong:
+			// Ignore client-sent pong frames. The server only emits pong in response to ping.
+			_ = e
 		case *chatv1.ChatEvent_MessageRead:
 			// Ignore client-sent read receipts. MarkAsRead is the authoritative, authenticated path.
 			_ = e

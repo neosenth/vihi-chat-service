@@ -31,12 +31,14 @@ type NATSConfig struct {
 
 // ServerConfig holds server-related configuration
 type ServerConfig struct {
-	Port             int
-	Host             string
-	ReadTimeout      time.Duration
-	WriteTimeout     time.Duration
-	ShutdownTimeout  time.Duration
-	EnableReflection bool
+	Port              int
+	Host              string
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	ShutdownTimeout   time.Duration
+	EnableReflection  bool
 }
 
 // DatabaseConfig holds database-related configuration
@@ -98,12 +100,14 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		Server: ServerConfig{
-			Port:             getEnvInt("SERVER_PORT", 8004),
-			Host:             getEnv("SERVER_HOST", "0.0.0.0"),
-			ReadTimeout:      getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second),
-			WriteTimeout:     getEnvDuration("SERVER_WRITE_TIMEOUT", 30*time.Second),
-			ShutdownTimeout:  getEnvDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
-			EnableReflection: getEnvBool("SERVER_ENABLE_REFLECTION", true),
+			Port:              getEnvInt("SERVER_PORT", 8004),
+			Host:              getEnv("SERVER_HOST", "0.0.0.0"),
+			ReadHeaderTimeout: getEnvDuration("SERVER_READ_HEADER_TIMEOUT", 30*time.Second),
+			ReadTimeout:       getEnvDuration("SERVER_READ_TIMEOUT", 0),
+			WriteTimeout:      getEnvDuration("SERVER_WRITE_TIMEOUT", 0),
+			IdleTimeout:       getEnvDuration("SERVER_IDLE_TIMEOUT", 30*time.Minute),
+			ShutdownTimeout:   getEnvDuration("SERVER_SHUTDOWN_TIMEOUT", 15*time.Second),
+			EnableReflection:  getEnvBool("SERVER_ENABLE_REFLECTION", true),
 		},
 		Database: DatabaseConfig{
 			URL:             getDatabaseURL(),

@@ -193,10 +193,16 @@ func main() {
 		w.Write([]byte("Ready"))
 	})
 
-	// Create HTTP server with h2c for HTTP/2 without TLS
+	// Create HTTP server with explicit streaming-safe timeouts.
+	// ReadTimeout/WriteTimeout remain disabled so bidi streams such as
+	// MessageStream can stay open indefinitely while the app is foregrounded.
 	server := &http.Server{
-		Addr:    cfg.GetServerAddr(),
-		Handler: h2c.NewHandler(corsMiddleware(mux), &http2.Server{}),
+		Addr:              cfg.GetServerAddr(),
+		Handler:           h2c.NewHandler(corsMiddleware(mux), &http2.Server{}),
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
 	}
 
 	// Start server in goroutine

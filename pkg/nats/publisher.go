@@ -29,13 +29,15 @@ type CloudEventEnvelope struct {
 
 // Publisher publishes chat events to NATS for notification service
 type Publisher struct {
-	nc    *nats.Conn
-	js    nats.JetStreamContext
+	nc      *nats.Conn
+	js      nats.JetStreamContext
 	subject string
 }
 
 // ChatMessageEvent payload inside CloudEvent data for message-sent (future: reactions in separate types)
 type ChatMessageEvent struct {
+	EventID           string `json:"event_id,omitempty"`
+	AggregateKey      string `json:"aggregate_key,omitempty"`
 	MessageID         string `json:"message_id"`
 	ConversationID    string `json:"conversation_id"`
 	SenderID          string `json:"sender_id"`
@@ -50,6 +52,8 @@ type ChatMessageEvent struct {
 	SmartType         string `json:"smart_message_type,omitempty"`
 	SmartPayload      string `json:"smart_message_payload,omitempty"`
 	JobID             string `json:"job_id,omitempty"`
+	AlertEligible     bool   `json:"alert_eligible,omitempty"`
+	AlertKind         string `json:"alert_kind,omitempty"`
 	Timestamp         int64  `json:"timestamp"`
 }
 
@@ -75,25 +79,26 @@ func NewPublisher(servers []string, authToken, subject string) (*Publisher, erro
 		return nil, fmt.Errorf("create JetStream context: %w", err)
 	}
 	return &Publisher{
-		nc:    nc,
-		js:    js,
+		nc:      nc,
+		js:      js,
 		subject: subject,
 	}, nil
 }
 
 // PublishChatMessage publishes a message-sent event as CloudEvents (notification service routes by type)
 func (p *Publisher) PublishChatMessage(ctx context.Context, evt ChatMessageEvent) error {
-	evt.Timestamp = time.Now().UnixMilli()
+	evt = decorateChatMessageEvent(evt)
 	dataBytes, err := json.Marshal(evt)
 	if err != nil {
 		return fmt.Errorf("marshal chat message data: %w", err)
 	}
+	ts := time.UnixMilli(evt.Timestamp)
 	ce := CloudEventEnvelope{
 		SpecVersion: "1.0",
 		Type:        ChatEventTypeMessageSent,
 		Source:      ChatEventSource,
-		ID:          uuid.New().String(),
-		Time:        time.Now(),
+		ID:          evt.EventID,
+		Time:        ts,
 		Data:        dataBytes,
 	}
 	value, err := json.Marshal(ce)
@@ -104,8 +109,8 @@ func (p *Publisher) PublishChatMessage(ctx context.Context, evt ChatMessageEvent
 		Subject: p.subject,
 		Data:    value,
 		Header: nats.Header{
-			"X-Message-Key": []string{evt.RecipientID},
-			"Nats-Msg-Id":   []string{ce.ID},
+			"X-Message-Key": []string{evt.AggregateKey},
+			"Nats-Msg-Id":   []string{evt.EventID},
 		},
 	}
 	if _, err := p.js.PublishMsg(msg, nats.Context(ctx)); err != nil {
@@ -121,4 +126,42 @@ func (p *Publisher) Close() error {
 	}
 	p.nc.Close()
 	return nil
+}
+
+func decorateChatMessageEvent(evt ChatMessageEvent) ChatMessageEvent {
+	evt.MessageID = strings.TrimSpace(evt.MessageID)
+	evt.ConversationID = strings.TrimSpace(evt.ConversationID)
+	evt.AggregateKey = strings.TrimSpace(evt.AggregateKey)
+	evt.EventID = strings.TrimSpace(evt.EventID)
+
+	if evt.Timestamp == 0 {
+		evt.Timestamp = time.Now().UnixMilli()
+	}
+	if evt.EventID == "" {
+		evt.EventID = evt.MessageID
+		if recipientID := strings.TrimSpace(evt.RecipientID); recipientID != "" {
+			evt.EventID = evt.MessageID + ":" + recipientID
+		}
+	}
+	if evt.EventID == "" {
+		evt.EventID = uuid.NewString()
+	}
+	if evt.AggregateKey == "" {
+		evt.AggregateKey = chatAggregateKey(evt.ConversationID)
+	}
+	if evt.AlertKind == "" {
+		if evt.AlertEligible {
+			evt.AlertKind = "smart_message"
+		} else {
+			evt.AlertKind = "direct_message"
+		}
+	}
+	return evt
+}
+
+func chatAggregateKey(conversationID string) string {
+	if conversationID != "" {
+		return "conversation:" + conversationID
+	}
+	return "conversation:unknown"
 }

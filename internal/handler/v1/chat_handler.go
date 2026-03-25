@@ -421,6 +421,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		if thumbnailURL == "" && msgType == chatv1.MessageType_MESSAGE_TYPE_IMAGE {
 			thumbnailURL = strings.TrimSpace(msg.GetMediaUrl())
 		}
+		isSmartMessage := msgType == chatv1.MessageType_MESSAGE_TYPE_SMART
 		for _, participantID := range participants {
 			if participantID != userID {
 				if targetRecipientID != "" && participantID != targetRecipientID {
@@ -431,17 +432,28 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				}
 				recipientIDs = append(recipientIDs, participantID)
 				if h.chatPublisher != nil {
-					// Only publish to NATS when recipient is offline (notification service will send push).
-					// Fail open: if presence check errors, publish so we don't miss notifications.
-					online, err := h.service.GetUserOnlineStatus(ctx, participantID)
-					if err != nil {
-						log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for NATS publish decision; publishing (fail open)")
-					}
-					if err != nil || !online {
-						if err == nil {
+					shouldPublish := isSmartMessage
+					if !isSmartMessage {
+						// Only publish plain messages when the recipient is offline.
+						// Fail open: if presence check errors, publish so we don't miss notifications.
+						online, err := h.service.GetUserOnlineStatus(ctx, participantID)
+						if err != nil {
+							log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for NATS publish decision; publishing (fail open)")
+							shouldPublish = true
+						} else if !online {
 							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to NATS for FCM")
+							shouldPublish = true
+						} else {
+							log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping NATS publish for FCM")
 						}
+					}
+					if shouldPublish {
 						loadSenderMeta()
+						alertEligible := isSmartMessage
+						alertKind := "direct_message"
+						if alertEligible {
+							alertKind = "smart_message"
+						}
 						if pubErr := h.chatPublisher.PublishChatMessage(ctx, natspkg.ChatMessageEvent{
 							MessageID:         msg.Id,
 							ConversationID:    msg.ConversationId,
@@ -457,12 +469,12 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 							SmartType:         msg.GetSmartMessageType(),
 							SmartPayload:      msg.GetSmartMessagePayload(),
 							JobID:             msg.GetJobId(),
+							AlertEligible:     alertEligible,
+							AlertKind:         alertKind,
 							Timestamp:         msg.CreatedAt,
 						}); pubErr != nil {
 							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to NATS (FCM may not be sent)")
 						}
-					} else {
-						log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping NATS publish for FCM")
 					}
 				}
 			}

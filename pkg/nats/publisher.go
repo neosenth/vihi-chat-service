@@ -36,25 +36,25 @@ type Publisher struct {
 
 // ChatMessageEvent payload inside CloudEvent data for message-sent (future: reactions in separate types)
 type ChatMessageEvent struct {
-	EventID           string `json:"event_id,omitempty"`
-	AggregateKey      string `json:"aggregate_key,omitempty"`
-	MessageID         string `json:"message_id"`
-	ConversationID    string `json:"conversation_id"`
-	SenderID          string `json:"sender_id"`
-	SenderDisplayName string `json:"sender_display_name,omitempty"`
-	SenderUsername    string `json:"sender_username,omitempty"`
-	SenderAvatarURL   string `json:"sender_avatar_url,omitempty"`
-	RecipientID       string `json:"recipient_id"`
-	Content           string `json:"content"`
-	MessagePreview    string `json:"message_preview,omitempty"`
-	ThumbnailURL      string `json:"thumbnail_url,omitempty"`
-	MessageType       string `json:"message_type"`
-	SmartType         string `json:"smart_message_type,omitempty"`
-	SmartPayload      string `json:"smart_message_payload,omitempty"`
-	JobID             string `json:"job_id,omitempty"`
-	AlertEligible     bool   `json:"alert_eligible,omitempty"`
-	AlertKind         string `json:"alert_kind,omitempty"`
-	Timestamp         int64  `json:"timestamp"`
+	EventID              string `json:"event_id,omitempty"`
+	AggregateKey         string `json:"aggregate_key,omitempty"`
+	MessageID            string `json:"message_id"`
+	ConversationID       string `json:"conversation_id"`
+	SenderID             string `json:"sender_id"`
+	SenderDisplayName    string `json:"sender_display_name,omitempty"`
+	SenderUsername       string `json:"sender_username,omitempty"`
+	SenderAvatarURL      string `json:"sender_avatar_url,omitempty"`
+	RecipientID          string `json:"recipient_id"`
+	Content              string `json:"content"`
+	MessagePreview       string `json:"message_preview,omitempty"`
+	ThumbnailURL         string `json:"thumbnail_url,omitempty"`
+	MessageType          string `json:"message_type"`
+	SmartType            string `json:"smart_message_type,omitempty"`
+	SmartPayload         string `json:"smart_message_payload,omitempty"`
+	JobID                string `json:"job_id,omitempty"`
+	NotificationEligible bool   `json:"notification_eligible,omitempty"`
+	NotificationKind     string `json:"notification_kind,omitempty"`
+	Timestamp            int64  `json:"timestamp"`
 }
 
 // NewPublisher creates a NATS publisher for chat events
@@ -149,11 +149,11 @@ func decorateChatMessageEvent(evt ChatMessageEvent) ChatMessageEvent {
 	if evt.AggregateKey == "" {
 		evt.AggregateKey = chatAggregateKey(evt.ConversationID)
 	}
-	if evt.AlertKind == "" {
-		if evt.AlertEligible {
-			evt.AlertKind = "smart_message"
+	if evt.NotificationKind == "" {
+		if evt.NotificationEligible {
+			evt.NotificationKind = "smart_message"
 		} else {
-			evt.AlertKind = "direct_message"
+			evt.NotificationKind = "direct_message"
 		}
 	}
 	return evt

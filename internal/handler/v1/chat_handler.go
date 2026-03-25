@@ -449,29 +449,29 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 					}
 					if shouldPublish {
 						loadSenderMeta()
-						alertEligible := isSmartMessage
-						alertKind := "direct_message"
-						if alertEligible {
-							alertKind = "smart_message"
+						notificationEligible := isSmartMessage
+						notificationKind := "direct_message"
+						if notificationEligible {
+							notificationKind = "smart_message"
 						}
 						if pubErr := h.chatPublisher.PublishChatMessage(ctx, natspkg.ChatMessageEvent{
-							MessageID:         msg.Id,
-							ConversationID:    msg.ConversationId,
-							SenderID:          userID,
-							SenderDisplayName: senderDisplayName,
-							SenderUsername:    senderUsername,
-							SenderAvatarURL:   senderAvatarURL,
-							RecipientID:       participantID,
-							Content:           contentPreview,
-							MessagePreview:    contentPreview,
-							ThumbnailURL:      thumbnailURL,
-							MessageType:       msg.MessageType.String(),
-							SmartType:         msg.GetSmartMessageType(),
-							SmartPayload:      msg.GetSmartMessagePayload(),
-							JobID:             msg.GetJobId(),
-							AlertEligible:     alertEligible,
-							AlertKind:         alertKind,
-							Timestamp:         msg.CreatedAt,
+							MessageID:            msg.Id,
+							ConversationID:       msg.ConversationId,
+							SenderID:             userID,
+							SenderDisplayName:    senderDisplayName,
+							SenderUsername:       senderUsername,
+							SenderAvatarURL:      senderAvatarURL,
+							RecipientID:          participantID,
+							Content:              contentPreview,
+							MessagePreview:       contentPreview,
+							ThumbnailURL:         thumbnailURL,
+							MessageType:          msg.MessageType.String(),
+							SmartType:            msg.GetSmartMessageType(),
+							SmartPayload:         msg.GetSmartMessagePayload(),
+							JobID:                msg.GetJobId(),
+							NotificationEligible: notificationEligible,
+							NotificationKind:     notificationKind,
+							Timestamp:            msg.CreatedAt,
 						}); pubErr != nil {
 							log.Warn().Err(pubErr).Str("recipient_id", participantID).Msg("Failed to publish chat event to NATS (FCM may not be sent)")
 						}

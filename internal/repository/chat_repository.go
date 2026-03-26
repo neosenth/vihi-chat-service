@@ -1066,25 +1066,46 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	return &msg, nil
 }
 
-func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1.Message) error {
+func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1.Message) (*chatv1.Message, bool, error) {
 	if msg == nil {
-		return errors.New("message is required")
+		return nil, false, errors.New("message is required")
 	}
 	if strings.TrimSpace(msg.GetConversationId()) == "" {
-		return errors.New("conversation_id is required")
+		return nil, false, errors.New("conversation_id is required")
 	}
 	if strings.TrimSpace(msg.GetSmartProjectionKey()) == "" {
-		return errors.New("smart_projection_key is required")
+		return nil, false, errors.New("smart_projection_key is required")
 	}
 	if msg.GetSmartCard() == nil {
-		return errors.New("smart_card is required")
+		return nil, false, errors.New("smart_card is required")
 	}
 	if strings.TrimSpace(msg.GetWorkflowInstanceId()) == "" {
-		return errors.New("workflow_instance_id is required")
+		return nil, false, errors.New("workflow_instance_id is required")
+	}
+	if msg.GetSmartVersion() <= 0 {
+		if msg.GetSmartCard().GetVersion() > 0 {
+			msg.SmartVersion = msg.GetSmartCard().GetVersion()
+		} else {
+			return nil, false, errors.New("smart_version is required")
+		}
+	}
+	if card := msg.GetSmartCard(); card != nil {
+		if card.GetVersion() > 0 && card.GetVersion() != msg.GetSmartVersion() {
+			return nil, false, errors.New("smart_version must match smart_card.version")
+		}
+		if cardWorkflowID := strings.TrimSpace(card.GetWorkflowInstanceId()); cardWorkflowID != "" && cardWorkflowID != strings.TrimSpace(msg.GetWorkflowInstanceId()) {
+			return nil, false, errors.New("workflow_instance_id must match smart_card.workflow_instance_id")
+		}
+		if cardProjectionKey := strings.TrimSpace(card.GetProjectionKey()); cardProjectionKey != "" && cardProjectionKey != strings.TrimSpace(msg.GetSmartProjectionKey()) {
+			return nil, false, errors.New("smart_projection_key must match smart_card.projection_key")
+		}
+		if cardJobID := strings.TrimSpace(card.GetJobId()); cardJobID != "" && strings.TrimSpace(msg.GetJobId()) != "" && cardJobID != strings.TrimSpace(msg.GetJobId()) {
+			return nil, false, errors.New("job_id must match smart_card.job_id")
+		}
 	}
 	payload, err := marshalSmartCard(msg.GetSmartCard())
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
 	msg.SmartMessagePayload = payload
@@ -1109,11 +1130,12 @@ func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1
 
 	mediaMetadataJSON, err := json.Marshal(map[string]string{})
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 
+	var appliedMessageID string
 	if visibleTo != nil {
-		_, err = r.db.Exec(ctx, `
+		err = r.db.QueryRow(ctx, `
 			INSERT INTO messages (
 				id, conversation_id, sender_id, content, message_type, media_metadata,
 				smart_message_type, smart_message_payload, job_id, visible_to_user_id,
@@ -1130,33 +1152,60 @@ func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1
 				sender_id = EXCLUDED.sender_id,
 				smart_message_type = EXCLUDED.smart_message_type,
 				updated_at = EXCLUDED.updated_at
+			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
+			   OR messages.smart_message_payload IS DISTINCT FROM EXCLUDED.smart_message_payload
+			   OR messages.smart_message_type IS DISTINCT FROM EXCLUDED.smart_message_type
+			   OR messages.sender_id IS DISTINCT FROM EXCLUDED.sender_id
+			   OR messages.job_id IS DISTINCT FROM EXCLUDED.job_id
+			   OR messages.workflow_instance_id IS DISTINCT FROM EXCLUDED.workflow_instance_id
+			RETURNING id
 		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
 			msg.GetSmartMessageType(), msg.GetSmartMessagePayload(), jobID, visibleTo,
-			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt)
-		return err
+			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt).Scan(&appliedMessageID)
+	} else {
+		err = r.db.QueryRow(ctx, `
+			INSERT INTO messages (
+				id, conversation_id, sender_id, content, message_type, media_metadata,
+				smart_message_type, smart_message_payload, job_id,
+				workflow_instance_id, smart_projection_key, smart_version,
+				created_at, updated_at
+			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			ON CONFLICT (conversation_id, smart_projection_key)
+			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL
+			DO UPDATE SET
+				smart_message_payload = EXCLUDED.smart_message_payload,
+				smart_version = EXCLUDED.smart_version,
+				workflow_instance_id = EXCLUDED.workflow_instance_id,
+				job_id = EXCLUDED.job_id,
+				sender_id = EXCLUDED.sender_id,
+				smart_message_type = EXCLUDED.smart_message_type,
+				updated_at = EXCLUDED.updated_at
+			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
+			   OR messages.smart_message_payload IS DISTINCT FROM EXCLUDED.smart_message_payload
+			   OR messages.smart_message_type IS DISTINCT FROM EXCLUDED.smart_message_type
+			   OR messages.sender_id IS DISTINCT FROM EXCLUDED.sender_id
+			   OR messages.job_id IS DISTINCT FROM EXCLUDED.job_id
+			   OR messages.workflow_instance_id IS DISTINCT FROM EXCLUDED.workflow_instance_id
+			RETURNING id
+		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
+			msg.GetSmartMessageType(), msg.GetSmartMessagePayload(), jobID,
+			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt).Scan(&appliedMessageID)
 	}
-
-	_, err = r.db.Exec(ctx, `
-		INSERT INTO messages (
-			id, conversation_id, sender_id, content, message_type, media_metadata,
-			smart_message_type, smart_message_payload, job_id,
-			workflow_instance_id, smart_projection_key, smart_version,
-			created_at, updated_at
-		) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-		ON CONFLICT (conversation_id, smart_projection_key)
-		WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL
-		DO UPDATE SET
-			smart_message_payload = EXCLUDED.smart_message_payload,
-			smart_version = EXCLUDED.smart_version,
-			workflow_instance_id = EXCLUDED.workflow_instance_id,
-			job_id = EXCLUDED.job_id,
-			sender_id = EXCLUDED.sender_id,
-			smart_message_type = EXCLUDED.smart_message_type,
-			updated_at = EXCLUDED.updated_at
-	`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
-		msg.GetSmartMessageType(), msg.GetSmartMessagePayload(), jobID,
-		msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt)
-	return err
+	applied := true
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+		applied = false
+	}
+	stored, loadErr := r.GetMessageByProjectionKey(ctx, msg.ConversationId, msg.GetSmartProjectionKey(), msg.GetVisibleToUserId())
+	if loadErr != nil {
+		return nil, false, loadErr
+	}
+	if stored == nil {
+		return nil, false, pgx.ErrNoRows
+	}
+	return stored, applied, nil
 }
 
 func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversationID, projectionKey, visibleToUserID string) (*chatv1.Message, error) {

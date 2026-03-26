@@ -662,15 +662,15 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
 	}
 	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
-	if targetRecipientID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID is required"))
-	}
 	participants, err := h.repo.GetConversationParticipants(ctx, convID)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", err))
 	}
 	visibleTo := strings.TrimSpace(req.Msg.GetVisibleToUserId())
 	if visibleTo != "" {
+		if targetRecipientID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID is required when visible_to_user_id is set"))
+		}
 		valid := false
 		for _, participantID := range participants {
 			if participantID == visibleTo {
@@ -684,6 +684,18 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 	}
 	if visibleTo != "" && visibleTo != targetRecipientID {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must match X-Target-User-ID"))
+	}
+	if targetRecipientID != "" && visibleTo == "" {
+		valid := false
+		for _, participantID := range participants {
+			if participantID == targetRecipientID {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a conversation participant"))
+		}
 	}
 
 	now := time.Now().UnixMilli()
@@ -700,6 +712,7 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
+	eventID := strings.TrimSpace(req.Msg.GetEventId())
 	if msg.JobId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id is required"))
 	}
@@ -712,6 +725,21 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 	if msg.SmartCard == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_card is required"))
 	}
+	if msg.SmartVersion <= 0 && msg.SmartCard.GetVersion() <= 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_version is required"))
+	}
+	if msg.SmartCard.GetVersion() > 0 && msg.SmartVersion > 0 && msg.SmartCard.GetVersion() != msg.SmartVersion {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_version must match smart_card.version"))
+	}
+	if cardWorkflowID := strings.TrimSpace(msg.SmartCard.GetWorkflowInstanceId()); cardWorkflowID != "" && cardWorkflowID != msg.WorkflowInstanceId {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workflow_instance_id must match smart_card.workflow_instance_id"))
+	}
+	if cardProjectionKey := strings.TrimSpace(msg.SmartCard.GetProjectionKey()); cardProjectionKey != "" && cardProjectionKey != msg.SmartProjectionKey {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_projection_key must match smart_card.projection_key"))
+	}
+	if cardJobID := strings.TrimSpace(msg.SmartCard.GetJobId()); cardJobID != "" && msg.JobId != "" && cardJobID != msg.JobId {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id must match smart_card.job_id"))
+	}
 	switch msg.SmartCard.GetCardKind() {
 	case jobv1.WorkflowCardKind_WORKFLOW_CARD_KIND_MILESTONE:
 		msg.SmartMessageType = smartMessageTypeWorkflowMilestoneV2
@@ -722,16 +750,15 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		v := visibleTo
 		msg.VisibleToUserId = &v
 	}
-	if err := h.repo.UpsertSmartCardMessage(ctx, msg); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
-	}
-
-	stored, err := h.repo.GetMessageByProjectionKey(ctx, convID, msg.SmartProjectionKey, visibleTo)
+	stored, applied, err := h.repo.UpsertSmartCardMessage(ctx, msg)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("load smart card message: %w", err))
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if stored == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("smart card message not found"))
+	}
+	if !applied {
+		return connect.NewResponse(&chatv1.UpsertSmartCardResponse{Message: stored}), nil
 	}
 
 	recipientIDs := make([]string, 0, len(participants))
@@ -748,6 +775,53 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 			},
 		}
 		h.bridge.PublishToUsers(ctx, recipientIDs, event)
+	}
+	if h.chatPublisher != nil {
+		contentPreview := "sent an update"
+		if card := stored.GetSmartCard(); card != nil {
+			switch {
+			case strings.TrimSpace(card.GetTitle()) != "":
+				contentPreview = strings.TrimSpace(card.GetTitle())
+			case strings.TrimSpace(card.GetBody()) != "":
+				contentPreview = strings.TrimSpace(card.GetBody())
+			case strings.TrimSpace(card.GetStateLabel()) != "":
+				contentPreview = strings.TrimSpace(card.GetStateLabel())
+			}
+		}
+		if len(contentPreview) > 100 {
+			contentPreview = contentPreview[:100] + "..."
+		}
+		for _, participantID := range recipientIDs {
+			if participantID == userID {
+				continue
+			}
+			perRecipientEventID := eventID
+			if perRecipientEventID != "" {
+				perRecipientEventID = perRecipientEventID + ":" + participantID
+			}
+			if pubErr := h.chatPublisher.PublishChatMessage(ctx, natspkg.ChatMessageEvent{
+				EventID:              perRecipientEventID,
+				MessageID:            stored.Id,
+				ConversationID:       stored.ConversationId,
+				WorkflowInstanceID:   stored.GetWorkflowInstanceId(),
+				SmartProjectionKey:   stored.GetSmartProjectionKey(),
+				SmartVersion:         stored.GetSmartVersion(),
+				SenderID:             userID,
+				RecipientID:          participantID,
+				Content:              contentPreview,
+				MessagePreview:       contentPreview,
+				ThumbnailURL:         strings.TrimSpace(stored.GetMediaUrl()),
+				MessageType:          stored.MessageType.String(),
+				SmartType:            stored.GetSmartMessageType(),
+				SmartPayload:         stored.GetSmartMessagePayload(),
+				JobID:                stored.GetJobId(),
+				NotificationEligible: true,
+				NotificationKind:     "smart_message",
+				Timestamp:            stored.GetUpdatedAt(),
+			}); pubErr != nil {
+				log.Warn().Err(pubErr).Str("recipient_id", participantID).Str("projection_key", stored.GetSmartProjectionKey()).Msg("Failed to publish smart card event to NATS")
+			}
+		}
 	}
 
 	return connect.NewResponse(&chatv1.UpsertSmartCardResponse{Message: stored}), nil

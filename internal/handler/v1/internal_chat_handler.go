@@ -107,11 +107,10 @@ func (h *InternalChatHandler) UpsertSmartCardInternal(
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID must be a valid UUID"))
 	}
 	targetUserID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
-	if targetUserID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID is required"))
-	}
-	if _, err := uuid.Parse(targetUserID); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a valid UUID"))
+	if targetUserID != "" {
+		if _, err := uuid.Parse(targetUserID); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a valid UUID"))
+		}
 	}
 
 	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)

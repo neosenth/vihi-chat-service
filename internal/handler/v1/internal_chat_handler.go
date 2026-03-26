@@ -18,6 +18,7 @@ const (
 	InternalGetOrCreateConversationProcedure   = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
 	InternalSendMessageProcedure               = "/chat.v1.InternalChatService/SendMessageInternal"
 	InternalUpdateSmartMessagePayloadProcedure = "/chat.v1.InternalChatService/UpdateSmartMessagePayloadInternal"
+	InternalUpsertSmartCardProcedure           = "/chat.v1.InternalChatService/UpsertSmartCardInternal"
 
 	HeaderActingUserID = "X-Acting-User-ID"
 	HeaderTargetUserID = "X-Target-User-ID"
@@ -88,4 +89,31 @@ func (h *InternalChatHandler) UpdateSmartMessagePayloadInternal(
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only job-service may update smart message payloads"))
 	}
 	return h.chatHandler.UpdateSmartMessagePayload(ctx, req)
+}
+
+func (h *InternalChatHandler) UpsertSmartCardInternal(
+	ctx context.Context,
+	req *connect.Request[chatv1.UpsertSmartCardRequest],
+) (*connect.Response[chatv1.UpsertSmartCardResponse], error) {
+	caller := strings.TrimSpace(req.Header().Get(middleware.HeaderServiceName))
+	if caller != allowedSmartPayloadCallerService {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only job-service may upsert smart cards"))
+	}
+	actingUserID := strings.TrimSpace(req.Header().Get(HeaderActingUserID))
+	if actingUserID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID is required"))
+	}
+	if _, err := uuid.Parse(actingUserID); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID must be a valid UUID"))
+	}
+	targetUserID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+	if targetUserID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID is required"))
+	}
+	if _, err := uuid.Parse(targetUserID); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a valid UUID"))
+	}
+
+	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
+	return h.chatHandler.UpsertSmartCard(ctx, req)
 }

@@ -40,6 +40,9 @@ type ChatMessageEvent struct {
 	AggregateKey         string `json:"aggregate_key,omitempty"`
 	MessageID            string `json:"message_id"`
 	ConversationID       string `json:"conversation_id"`
+	WorkflowInstanceID   string `json:"workflow_instance_id,omitempty"`
+	SmartProjectionKey   string `json:"smart_projection_key,omitempty"`
+	SmartVersion         int64  `json:"smart_version,omitempty"`
 	SenderID             string `json:"sender_id"`
 	SenderDisplayName    string `json:"sender_display_name,omitempty"`
 	SenderUsername       string `json:"sender_username,omitempty"`
@@ -131,6 +134,8 @@ func (p *Publisher) Close() error {
 func decorateChatMessageEvent(evt ChatMessageEvent) ChatMessageEvent {
 	evt.MessageID = strings.TrimSpace(evt.MessageID)
 	evt.ConversationID = strings.TrimSpace(evt.ConversationID)
+	evt.WorkflowInstanceID = strings.TrimSpace(evt.WorkflowInstanceID)
+	evt.SmartProjectionKey = strings.TrimSpace(evt.SmartProjectionKey)
 	evt.AggregateKey = strings.TrimSpace(evt.AggregateKey)
 	evt.EventID = strings.TrimSpace(evt.EventID)
 
@@ -147,7 +152,7 @@ func decorateChatMessageEvent(evt ChatMessageEvent) ChatMessageEvent {
 		evt.EventID = uuid.NewString()
 	}
 	if evt.AggregateKey == "" {
-		evt.AggregateKey = chatAggregateKey(evt.ConversationID)
+		evt.AggregateKey = smartAggregateKey(evt)
 	}
 	if evt.NotificationKind == "" {
 		if evt.NotificationEligible {
@@ -157,6 +162,16 @@ func decorateChatMessageEvent(evt ChatMessageEvent) ChatMessageEvent {
 		}
 	}
 	return evt
+}
+
+func smartAggregateKey(evt ChatMessageEvent) string {
+	if evt.SmartProjectionKey != "" {
+		return "smart_projection:" + evt.SmartProjectionKey
+	}
+	if evt.WorkflowInstanceID != "" {
+		return "workflow:" + evt.WorkflowInstanceID
+	}
+	return chatAggregateKey(evt.ConversationID)
 }
 
 func chatAggregateKey(conversationID string) string {

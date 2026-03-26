@@ -24,6 +24,21 @@ func TestDecorateChatMessageEventDerivesRecipientScopedEventID(t *testing.T) {
 	}
 }
 
+func TestDecorateChatMessageEventUsesSmartProjectionAggregateKey(t *testing.T) {
+	evt := decorateChatMessageEvent(ChatMessageEvent{
+		MessageID:            "msg-123",
+		ConversationID:       "conv-456",
+		RecipientID:          "user-789",
+		SmartProjectionKey:   "workflow:abc:viewer:def:active",
+		WorkflowInstanceID:   "workflow-abc",
+		NotificationEligible: true,
+	})
+
+	if evt.AggregateKey != "smart_projection:workflow:abc:viewer:def:active" {
+		t.Fatalf("unexpected aggregate_key: %q", evt.AggregateKey)
+	}
+}
+
 func TestDecorateChatMessageEventMarksDirectMessagesAsNonNotificationEligible(t *testing.T) {
 	evt := decorateChatMessageEvent(ChatMessageEvent{
 		MessageID:      "msg-123",

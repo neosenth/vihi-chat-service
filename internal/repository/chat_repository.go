@@ -13,11 +13,13 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
+	jobv1 "git.xsenth.com/neosenth/vihi-gen-go/job/v1"
 	userv1 "git.xsenth.com/neosenth/vihi-gen-go/user/v1"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // ErrSmartMessagePayloadUpdateNotFound is returned when no SMART row matches conversation_id + message_id.
@@ -131,6 +133,44 @@ func decodeMediaMetadata(raw []byte) map[string]string {
 		return map[string]string{}
 	}
 	return out
+}
+
+func marshalSmartCard(card *jobv1.WorkflowCard) (string, error) {
+	if card == nil {
+		return "", nil
+	}
+	bytes, err := protojson.MarshalOptions{
+		UseProtoNames:   true,
+		EmitUnpopulated: true,
+	}.Marshal(card)
+	if err != nil {
+		return "", err
+	}
+	return string(bytes), nil
+}
+
+func hydrateSmartCard(msg *chatv1.Message) {
+	if msg == nil || msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_SMART {
+		return
+	}
+	payload := strings.TrimSpace(msg.GetSmartMessagePayload())
+	if payload == "" {
+		return
+	}
+	card := &jobv1.WorkflowCard{}
+	if err := protojson.Unmarshal([]byte(payload), card); err != nil {
+		return
+	}
+	msg.SmartCard = card
+	if msg.WorkflowInstanceId == "" {
+		msg.WorkflowInstanceId = strings.TrimSpace(card.GetWorkflowInstanceId())
+	}
+	if msg.SmartProjectionKey == "" {
+		msg.SmartProjectionKey = strings.TrimSpace(card.GetProjectionKey())
+	}
+	if msg.SmartVersion == 0 {
+		msg.SmartVersion = card.GetVersion()
+	}
 }
 
 func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
@@ -680,6 +720,13 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if msg.SmartMessageType != "" {
 		smartMsgType = msg.SmartMessageType
 	}
+	if msg.GetSmartCard() != nil && strings.TrimSpace(msg.GetSmartMessagePayload()) == "" {
+		payload, err := marshalSmartCard(msg.GetSmartCard())
+		if err != nil {
+			return err
+		}
+		msg.SmartMessagePayload = payload
+	}
 	if msg.SmartMessagePayload != "" {
 		smartMsgPayload = msg.SmartMessagePayload
 	}
@@ -689,6 +736,13 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	var visibleTo interface{}
 	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
 		visibleTo = v
+	}
+	var workflowInstanceID, smartProjectionKey interface{}
+	if v := strings.TrimSpace(msg.GetWorkflowInstanceId()); v != "" {
+		workflowInstanceID = v
+	}
+	if v := strings.TrimSpace(msg.GetSmartProjectionKey()); v != "" {
+		smartProjectionKey = v
 	}
 	mediaMetadata := msg.GetMediaMetadata()
 	if mediaMetadata == nil {
@@ -704,11 +758,13 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
             id, conversation_id, sender_id, content, message_type,
             media_url, media_thumbnail_url, video_share_id,
             media_metadata, smart_message_type, smart_message_payload, job_id, visible_to_user_id,
+            workflow_instance_id, smart_projection_key, smart_version,
             created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
 		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID,
-		mediaMetadataJSON, smartMsgType, smartMsgPayload, jobID, visibleTo, createdAt, updatedAt)
+		mediaMetadataJSON, smartMsgType, smartMsgPayload, jobID, visibleTo,
+		workflowInstanceID, smartProjectionKey, msg.GetSmartVersion(), createdAt, updatedAt)
 	return err
 }
 
@@ -717,6 +773,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.video_share_id,
                m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+               m.workflow_instance_id, m.smart_projection_key, m.smart_version,
                m.created_at, m.updated_at,
                COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
         FROM messages m
@@ -726,6 +783,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                  m.media_url, m.media_thumbnail_url, m.video_share_id,
                  m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+                 m.workflow_instance_id, m.smart_projection_key, m.smart_version,
                  m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
@@ -766,12 +824,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var mediaMetadataRaw []byte
 		var smartMsgType, smartMsgPayload, jobID sql.NullString
 		var visibleTo sql.NullString
+		var workflowInstanceID, smartProjectionKey sql.NullString
+		var smartVersion sql.NullInt64
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
 			&mediaThumbnailUrl, &videoShareID, &mediaMetadataRaw,
 			&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
+			&workflowInstanceID, &smartProjectionKey, &smartVersion,
 			&createdAt, &updatedAt, &readBy)
 		if err != nil {
 			return nil, false, err
@@ -811,6 +872,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 			v := strings.TrimSpace(visibleTo.String)
 			msg.VisibleToUserId = &v
 		}
+		if workflowInstanceID.Valid {
+			msg.WorkflowInstanceId = workflowInstanceID.String
+		}
+		if smartProjectionKey.Valid {
+			msg.SmartProjectionKey = smartProjectionKey.String
+		}
+		if smartVersion.Valid {
+			msg.SmartVersion = smartVersion.Int64
+		}
 
 		msg.MessageType = messageTypeFromString(messageTypeStr)
 
@@ -819,6 +889,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		msg.UpdatedAt = updatedAt.UnixMilli()
 
 		msg.ReadBy = readBy
+		hydrateSmartCard(&msg)
 		messages = append(messages, &msg)
 	}
 
@@ -903,6 +974,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
 		       m.media_url, m.media_thumbnail_url, m.video_share_id,
 		       m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		       m.created_at, m.updated_at,
 		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
 		FROM messages m
@@ -911,6 +983,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
 		         m.media_url, m.media_thumbnail_url, m.video_share_id, m.media_metadata,
 		         m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		         m.created_at, m.updated_at
 	`, messageID, conversationID)
 
@@ -922,12 +995,15 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var mediaMetadataRaw []byte
 	var smartMsgType, smartMsgPayload, jobID sql.NullString
 	var visibleTo sql.NullString
+	var workflowInstanceID, smartProjectionKey sql.NullString
+	var smartVersion sql.NullInt64
 	var content sql.NullString
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
 		&mediaThumbnailURL, &videoShareID, &mediaMetadataRaw,
 		&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
+		&workflowInstanceID, &smartProjectionKey, &smartVersion,
 		&createdAt, &updatedAt, &readBy); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -961,12 +1037,22 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		v := strings.TrimSpace(visibleTo.String)
 		msg.VisibleToUserId = &v
 	}
+	if workflowInstanceID.Valid {
+		msg.WorkflowInstanceId = workflowInstanceID.String
+	}
+	if smartProjectionKey.Valid {
+		msg.SmartProjectionKey = smartProjectionKey.String
+	}
+	if smartVersion.Valid {
+		msg.SmartVersion = smartVersion.Int64
+	}
 
 	msg.MessageType = messageTypeFromString(messageTypeStr)
 
 	msg.CreatedAt = createdAt.UnixMilli()
 	msg.UpdatedAt = updatedAt.UnixMilli()
 	msg.ReadBy = readBy
+	hydrateSmartCard(&msg)
 
 	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
 		msg.Sender = &chatv1.UserSummary{
@@ -977,6 +1063,200 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
 	}
 
+	return &msg, nil
+}
+
+func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1.Message) error {
+	if msg == nil {
+		return errors.New("message is required")
+	}
+	if strings.TrimSpace(msg.GetConversationId()) == "" {
+		return errors.New("conversation_id is required")
+	}
+	if strings.TrimSpace(msg.GetSmartProjectionKey()) == "" {
+		return errors.New("smart_projection_key is required")
+	}
+	if msg.GetSmartCard() == nil {
+		return errors.New("smart_card is required")
+	}
+	if strings.TrimSpace(msg.GetWorkflowInstanceId()) == "" {
+		return errors.New("workflow_instance_id is required")
+	}
+	payload, err := marshalSmartCard(msg.GetSmartCard())
+	if err != nil {
+		return err
+	}
+	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
+	msg.SmartMessagePayload = payload
+
+	createdAt := time.UnixMilli(msg.CreatedAt)
+	updatedAt := time.UnixMilli(msg.UpdatedAt)
+	if msg.CreatedAt == 0 {
+		createdAt = time.Now().UTC()
+	}
+	if msg.UpdatedAt == 0 {
+		updatedAt = createdAt
+	}
+
+	var visibleTo interface{}
+	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
+		visibleTo = v
+	}
+	var jobID interface{}
+	if v := strings.TrimSpace(msg.GetJobId()); v != "" {
+		jobID = v
+	}
+
+	mediaMetadataJSON, err := json.Marshal(map[string]string{})
+	if err != nil {
+		return err
+	}
+
+	if visibleTo != nil {
+		_, err = r.db.Exec(ctx, `
+			INSERT INTO messages (
+				id, conversation_id, sender_id, content, message_type, media_metadata,
+				smart_message_type, smart_message_payload, job_id, visible_to_user_id,
+				workflow_instance_id, smart_projection_key, smart_version,
+				created_at, updated_at
+			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			ON CONFLICT (conversation_id, smart_projection_key, visible_to_user_id)
+			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NOT NULL
+			DO UPDATE SET
+				smart_message_payload = EXCLUDED.smart_message_payload,
+				smart_version = EXCLUDED.smart_version,
+				workflow_instance_id = EXCLUDED.workflow_instance_id,
+				job_id = EXCLUDED.job_id,
+				sender_id = EXCLUDED.sender_id,
+				smart_message_type = EXCLUDED.smart_message_type,
+				updated_at = EXCLUDED.updated_at
+		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
+			msg.GetSmartMessageType(), msg.GetSmartMessagePayload(), jobID, visibleTo,
+			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt)
+		return err
+	}
+
+	_, err = r.db.Exec(ctx, `
+		INSERT INTO messages (
+			id, conversation_id, sender_id, content, message_type, media_metadata,
+			smart_message_type, smart_message_payload, job_id,
+			workflow_instance_id, smart_projection_key, smart_version,
+			created_at, updated_at
+		) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		ON CONFLICT (conversation_id, smart_projection_key)
+		WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL
+		DO UPDATE SET
+			smart_message_payload = EXCLUDED.smart_message_payload,
+			smart_version = EXCLUDED.smart_version,
+			workflow_instance_id = EXCLUDED.workflow_instance_id,
+			job_id = EXCLUDED.job_id,
+			sender_id = EXCLUDED.sender_id,
+			smart_message_type = EXCLUDED.smart_message_type,
+			updated_at = EXCLUDED.updated_at
+	`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
+		msg.GetSmartMessageType(), msg.GetSmartMessagePayload(), jobID,
+		msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt)
+	return err
+}
+
+func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversationID, projectionKey, visibleToUserID string) (*chatv1.Message, error) {
+	query := `
+		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		       m.media_url, m.media_thumbnail_url, m.video_share_id,
+		       m.media_metadata, m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
+		       m.created_at, m.updated_at,
+		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
+		FROM messages m
+		LEFT JOIN message_reads mr ON m.id = mr.message_id
+		WHERE m.conversation_id = $1::uuid
+		  AND m.smart_projection_key = $2
+	`
+	args := []interface{}{conversationID, projectionKey}
+	if strings.TrimSpace(visibleToUserID) == "" {
+		query += ` AND m.visible_to_user_id IS NULL`
+	} else {
+		query += ` AND m.visible_to_user_id = $3::uuid`
+		args = append(args, visibleToUserID)
+	}
+	query += `
+		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		         m.media_url, m.media_thumbnail_url, m.video_share_id, m.media_metadata,
+		         m.smart_message_type, m.smart_message_payload, m.job_id, m.visible_to_user_id,
+		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
+		         m.created_at, m.updated_at
+		ORDER BY m.updated_at DESC
+		LIMIT 1
+	`
+
+	row := r.db.QueryRow(ctx, query, args...)
+	var msg chatv1.Message
+	var readBy []string
+	var messageTypeStr string
+	var createdAt, updatedAt time.Time
+	var mediaURL, mediaThumbnailURL, videoShareID sql.NullString
+	var mediaMetadataRaw []byte
+	var smartMsgType, smartMsgPayload, jobID sql.NullString
+	var visibleTo, workflowInstanceID, smartProjectionKey sql.NullString
+	var smartVersion sql.NullInt64
+	var content sql.NullString
+
+	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
+		&content, &messageTypeStr, &mediaURL,
+		&mediaThumbnailURL, &videoShareID, &mediaMetadataRaw,
+		&smartMsgType, &smartMsgPayload, &jobID, &visibleTo,
+		&workflowInstanceID, &smartProjectionKey, &smartVersion,
+		&createdAt, &updatedAt, &readBy); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if content.Valid {
+		msg.Content = content.String
+	}
+	if mediaURL.Valid {
+		msg.MediaUrl = mediaURL.String
+	}
+	if mediaThumbnailURL.Valid {
+		msg.MediaThumbnailUrl = mediaThumbnailURL.String
+	}
+	if videoShareID.Valid {
+		msg.VideoShareId = videoShareID.String
+	}
+	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
+	if smartMsgType.Valid {
+		msg.SmartMessageType = smartMsgType.String
+	}
+	if smartMsgPayload.Valid {
+		msg.SmartMessagePayload = smartMsgPayload.String
+	}
+	if jobID.Valid {
+		msg.JobId = jobID.String
+	}
+	if visibleTo.Valid && strings.TrimSpace(visibleTo.String) != "" {
+		v := strings.TrimSpace(visibleTo.String)
+		msg.VisibleToUserId = &v
+	}
+	if workflowInstanceID.Valid {
+		msg.WorkflowInstanceId = workflowInstanceID.String
+	}
+	if smartProjectionKey.Valid {
+		msg.SmartProjectionKey = smartProjectionKey.String
+	}
+	if smartVersion.Valid {
+		msg.SmartVersion = smartVersion.Int64
+	}
+	msg.MessageType = messageTypeFromString(messageTypeStr)
+	msg.CreatedAt = createdAt.UnixMilli()
+	msg.UpdatedAt = updatedAt.UnixMilli()
+	msg.ReadBy = readBy
+	hydrateSmartCard(&msg)
+	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
+		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: userInfo.Username}
+	} else {
+		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
+	}
 	return &msg, nil
 }
 

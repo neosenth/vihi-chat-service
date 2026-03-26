@@ -19,10 +19,16 @@ import (
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
+	jobv1 "git.xsenth.com/neosenth/vihi-gen-go/job/v1"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+)
+
+const (
+	smartMessageTypeWorkflowCardV2      = "workflow_card_v2"
+	smartMessageTypeWorkflowMilestoneV2 = "workflow_milestone_v2"
 )
 
 type ChatHandler struct {
@@ -290,8 +296,8 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		if strings.TrimSpace(req.Msg.GetJobId()) == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id required for MESSAGE_TYPE_SMART"))
 		}
-		if strings.TrimSpace(req.Msg.GetSmartMessageType()) == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_message_type required for MESSAGE_TYPE_SMART"))
+		if strings.TrimSpace(req.Msg.GetSmartMessageType()) == "" && req.Msg.GetSmartCard() == nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_message_type or smart_card required for MESSAGE_TYPE_SMART"))
 		}
 	}
 
@@ -336,8 +342,20 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	}
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_SMART {
 		msg.SmartMessageType = strings.TrimSpace(req.Msg.GetSmartMessageType())
+		if msg.SmartMessageType == "" && req.Msg.GetSmartCard() != nil {
+			switch req.Msg.GetSmartCard().GetCardKind() {
+			case jobv1.WorkflowCardKind_WORKFLOW_CARD_KIND_MILESTONE:
+				msg.SmartMessageType = smartMessageTypeWorkflowMilestoneV2
+			default:
+				msg.SmartMessageType = smartMessageTypeWorkflowCardV2
+			}
+		}
 		msg.SmartMessagePayload = req.Msg.GetSmartMessagePayload()
 		msg.JobId = strings.TrimSpace(req.Msg.GetJobId())
+		msg.WorkflowInstanceId = strings.TrimSpace(req.Msg.GetWorkflowInstanceId())
+		msg.SmartProjectionKey = strings.TrimSpace(req.Msg.GetSmartProjectionKey())
+		msg.SmartVersion = req.Msg.GetSmartVersion()
+		msg.SmartCard = req.Msg.GetSmartCard()
 	}
 	if visibleTo != "" {
 		v := visibleTo
@@ -416,7 +434,20 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 			case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
 				contentPreview = "shared a location"
 			case chatv1.MessageType_MESSAGE_TYPE_SMART:
-				contentPreview = "sent an update"
+				if card := msg.GetSmartCard(); card != nil {
+					switch {
+					case strings.TrimSpace(card.GetTitle()) != "":
+						contentPreview = strings.TrimSpace(card.GetTitle())
+					case strings.TrimSpace(card.GetBody()) != "":
+						contentPreview = strings.TrimSpace(card.GetBody())
+					case strings.TrimSpace(card.GetStateLabel()) != "":
+						contentPreview = strings.TrimSpace(card.GetStateLabel())
+					default:
+						contentPreview = "sent an update"
+					}
+				} else {
+					contentPreview = "sent an update"
+				}
 			default:
 				contentPreview = "sent a message"
 			}
@@ -464,6 +495,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 						if pubErr := h.chatPublisher.PublishChatMessage(ctx, natspkg.ChatMessageEvent{
 							MessageID:            msg.Id,
 							ConversationID:       msg.ConversationId,
+							WorkflowInstanceID:   msg.GetWorkflowInstanceId(),
+							SmartProjectionKey:   msg.GetSmartProjectionKey(),
+							SmartVersion:         msg.GetSmartVersion(),
 							SenderID:             userID,
 							SenderDisplayName:    senderDisplayName,
 							SenderUsername:       senderUsername,
@@ -609,6 +643,114 @@ func (h *ChatHandler) UpdateSmartMessagePayload(ctx context.Context, req *connec
 	}
 
 	return connect.NewResponse(&chatv1.UpdateSmartMessagePayloadResponse{Message: msg}), nil
+}
+
+func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[chatv1.UpsertSmartCardRequest]) (*connect.Response[chatv1.UpsertSmartCardResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	convID := strings.TrimSpace(req.Msg.GetConversationId())
+	if convID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
+	}
+	ok, err := h.repo.IsParticipant(ctx, convID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+	if targetRecipientID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID is required"))
+	}
+	participants, err := h.repo.GetConversationParticipants(ctx, convID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", err))
+	}
+	visibleTo := strings.TrimSpace(req.Msg.GetVisibleToUserId())
+	if visibleTo != "" {
+		valid := false
+		for _, participantID := range participants {
+			if participantID == visibleTo {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must be a conversation participant"))
+		}
+	}
+	if visibleTo != "" && visibleTo != targetRecipientID {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("visible_to_user_id must match X-Target-User-ID"))
+	}
+
+	now := time.Now().UnixMilli()
+	msg := &chatv1.Message{
+		Id:                 uuid.New().String(),
+		ConversationId:     convID,
+		SenderId:           userID,
+		MessageType:        chatv1.MessageType_MESSAGE_TYPE_SMART,
+		JobId:              strings.TrimSpace(req.Msg.GetJobId()),
+		WorkflowInstanceId: strings.TrimSpace(req.Msg.GetWorkflowInstanceId()),
+		SmartProjectionKey: strings.TrimSpace(req.Msg.GetSmartProjectionKey()),
+		SmartVersion:       req.Msg.GetSmartVersion(),
+		SmartCard:          req.Msg.GetSmartCard(),
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if msg.JobId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id is required"))
+	}
+	if msg.WorkflowInstanceId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workflow_instance_id is required"))
+	}
+	if msg.SmartProjectionKey == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_projection_key is required"))
+	}
+	if msg.SmartCard == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_card is required"))
+	}
+	switch msg.SmartCard.GetCardKind() {
+	case jobv1.WorkflowCardKind_WORKFLOW_CARD_KIND_MILESTONE:
+		msg.SmartMessageType = smartMessageTypeWorkflowMilestoneV2
+	default:
+		msg.SmartMessageType = smartMessageTypeWorkflowCardV2
+	}
+	if visibleTo != "" {
+		v := visibleTo
+		msg.VisibleToUserId = &v
+	}
+	if err := h.repo.UpsertSmartCardMessage(ctx, msg); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+
+	stored, err := h.repo.GetMessageByProjectionKey(ctx, convID, msg.SmartProjectionKey, visibleTo)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("load smart card message: %w", err))
+	}
+	if stored == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("smart card message not found"))
+	}
+
+	recipientIDs := make([]string, 0, len(participants))
+	for _, participantID := range participants {
+		if visibleTo != "" && participantID != visibleTo {
+			continue
+		}
+		recipientIDs = append(recipientIDs, participantID)
+	}
+	if len(recipientIDs) > 0 {
+		event := &chatv1.ChatEvent{
+			Event: &chatv1.ChatEvent_MessageUpdated{
+				MessageUpdated: &chatv1.MessageUpdated{Message: stored},
+			},
+		}
+		h.bridge.PublishToUsers(ctx, recipientIDs, event)
+	}
+
+	return connect.NewResponse(&chatv1.UpsertSmartCardResponse{Message: stored}), nil
 }
 
 func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedVideosRequest]) (*connect.Response[chatv1.ListConversationSharedVideosResponse], error) {

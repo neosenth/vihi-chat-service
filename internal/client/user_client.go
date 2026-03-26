@@ -16,11 +16,10 @@ import (
 // UserClient handles communication with the User Service.
 // All lookups use InternalUserService (service-to-service) with X-Service-Name.
 type UserClient struct {
-	internalClient         userv1connect.InternalUserServiceClient
-	internalPresenceClient userv1connect.InternalPresenceServiceClient
-	publicClient           userv1connect.UserServiceClient
-	config                 UserClientConfig
-	serviceName            string
+	internalClient userv1connect.InternalUserServiceClient
+	publicClient   userv1connect.UserServiceClient
+	config         UserClientConfig
+	serviceName    string
 }
 
 // UserClientConfig holds configuration for the user client
@@ -60,11 +59,6 @@ func NewUserClient(cfg UserClientConfig) *UserClient {
 			cfg.BaseURL,
 			connect.WithGRPC(),
 		),
-		internalPresenceClient: userv1connect.NewInternalPresenceServiceClient(
-			httpClient,
-			cfg.BaseURL,
-			connect.WithGRPC(),
-		),
 		publicClient: userv1connect.NewUserServiceClient(
 			httpClient,
 			cfg.BaseURL,
@@ -84,7 +78,7 @@ func (c *UserClient) GetPresenceEntries(ctx context.Context, userIDs []string) (
 	})
 	req.Header().Set("X-Service-Name", c.serviceName)
 
-	resp, err := c.internalPresenceClient.GetPresenceEntries(ctx, req)
+	resp, err := c.internalClient.GetPresenceEntries(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get presence entries: %w", err)
 	}

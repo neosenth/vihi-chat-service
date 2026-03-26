@@ -1,6 +1,5 @@
--- Smart message and job context for gig economy (job-service integration)
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS smart_message_type VARCHAR(50);
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS smart_message_payload JSONB;
+-- Typed workflow smart cards and job context for chat/job integration.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS smart_card JSONB;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS job_id VARCHAR(255);
 
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS job_id VARCHAR(255);

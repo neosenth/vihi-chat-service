@@ -52,8 +52,7 @@ type ChatMessageEvent struct {
 	MessagePreview       string `json:"message_preview,omitempty"`
 	ThumbnailURL         string `json:"thumbnail_url,omitempty"`
 	MessageType          string `json:"message_type"`
-	SmartType            string `json:"smart_message_type,omitempty"`
-	SmartPayload         string `json:"smart_message_payload,omitempty"`
+	SmartCard            string `json:"smart_card,omitempty"`
 	JobID                string `json:"job_id,omitempty"`
 	NotificationEligible bool   `json:"notification_eligible,omitempty"`
 	NotificationKind     string `json:"notification_kind,omitempty"`

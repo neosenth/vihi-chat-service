@@ -13,6 +13,7 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
+	userv1 "git.xsenth.com/neosenth/vihi-gen-go/user/v1"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -34,6 +35,23 @@ type SharedVideoItem struct {
 	SharedAtMs     int64
 }
 
+func canonicalDirectConversationPair(userID, otherUserID string) (string, string) {
+	userID = strings.TrimSpace(userID)
+	otherUserID = strings.TrimSpace(otherUserID)
+	if strings.Compare(userID, otherUserID) <= 0 {
+		return userID, otherUserID
+	}
+	return otherUserID, userID
+}
+
+func nullableString(value string) interface{} {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	return trimmed
+}
+
 func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	db, err := pgxpool.New(context.Background(), cfg.GetDatabaseURL())
 	if err != nil {
@@ -45,6 +63,21 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 		cfg:        cfg,
 		userClient: userClient,
 	}
+}
+
+func (r *ChatRepository) IsUserGloballyOnline(ctx context.Context, userID string) (bool, error) {
+	if strings.TrimSpace(userID) == "" {
+		return false, nil
+	}
+	entries, err := r.userClient.GetPresenceEntries(ctx, []string{userID})
+	if err != nil {
+		return false, err
+	}
+	entry := entries[userID]
+	if entry == nil {
+		return false, nil
+	}
+	return entry.State == userv1.PresenceState_PRESENCE_STATE_ONLINE, nil
 }
 
 func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
@@ -328,29 +361,20 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 }
 
 func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, otherUserID string, jobID string) (*chatv1.Conversation, bool, error) {
-	// Try to find existing conversation - check both user orders
-	var convID string
-	err := r.db.QueryRow(ctx, `
-        SELECT DISTINCT c.id FROM conversations c
-        WHERE c.id IN (
-            SELECT cp1.conversation_id 
-            FROM conversation_participants cp1
-            JOIN conversation_participants cp2 ON cp1.conversation_id = cp2.conversation_id
-            WHERE cp1.user_id = $1 AND cp2.user_id = $2
-        )
-        LIMIT 1
-    `, userID, otherUserID).Scan(&convID)
-
-	if err == nil && convID != "" {
-		conv, err := r.getConversationByID(ctx, convID, userID)
-		if err != nil {
-			return nil, false, err
-		}
-		return conv, false, nil
+	userID = strings.TrimSpace(userID)
+	otherUserID = strings.TrimSpace(otherUserID)
+	jobID = strings.TrimSpace(jobID)
+	if userID == "" || otherUserID == "" {
+		return nil, false, errors.New("user ids are required")
+	}
+	if userID == otherUserID {
+		return nil, false, errors.New("direct conversations require two different users")
 	}
 
-	// Create new conversation
-	convID = uuid.New().String()
+	directUserLow, directUserHigh := canonicalDirectConversationPair(
+		userID,
+		otherUserID,
+	)
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -358,37 +382,85 @@ func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, ot
 	}
 	defer tx.Rollback(ctx)
 
-	if jobID != "" {
-		_, err = tx.Exec(ctx, "INSERT INTO conversations (id, type, job_id) VALUES ($1, $2, $3)", convID, "DIRECT", jobID)
-	} else {
-		_, err = tx.Exec(ctx, "INSERT INTO conversations (id, type) VALUES ($1, $2)", convID, "DIRECT")
-	}
-	if err != nil {
+	var convID string
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM conversations
+		WHERE type = 'DIRECT'
+		  AND direct_user_low = $1
+		  AND direct_user_high = $2
+		LIMIT 1
+	`, directUserLow, directUserHigh).Scan(&convID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, err
 	}
 
-	// Get usernames from user-service
+	created := false
+	if errors.Is(err, pgx.ErrNoRows) {
+		insertID := uuid.New().String()
+		err = tx.QueryRow(ctx, `
+			INSERT INTO conversations (
+				id,
+				type,
+				job_id,
+				direct_user_low,
+				direct_user_high
+			) VALUES ($1, 'DIRECT', $2, $3, $4)
+			ON CONFLICT (type, direct_user_low, direct_user_high) DO NOTHING
+			RETURNING id
+		`, insertID, nullableString(jobID), directUserLow, directUserHigh).Scan(&convID)
+		switch {
+		case err == nil:
+			created = true
+		case errors.Is(err, pgx.ErrNoRows):
+			if err = tx.QueryRow(ctx, `
+				SELECT id
+				FROM conversations
+				WHERE type = 'DIRECT'
+				  AND direct_user_low = $1
+				  AND direct_user_high = $2
+				LIMIT 1
+			`, directUserLow, directUserHigh).Scan(&convID); err != nil {
+				return nil, false, err
+			}
+		default:
+			return nil, false, err
+		}
+	}
+
 	var userUsername, otherUsername string
 	userInfo, err := r.userClient.GetUser(ctx, userID)
 	if err != nil {
-		userUsername = userID // Fallback to user ID if not found
+		userUsername = userID
 	} else {
 		userUsername = userInfo.Username
 	}
 
 	otherUserInfo, err := r.userClient.GetUser(ctx, otherUserID)
 	if err != nil {
-		otherUsername = otherUserID // Fallback to user ID if not found
+		otherUsername = otherUserID
 	} else {
 		otherUsername = otherUserInfo.Username
 	}
 
 	_, err = tx.Exec(ctx, `
-        INSERT INTO conversation_participants (conversation_id, user_id, username) 
-        VALUES ($1, $2, $3), ($1, $4, $5)
-    `, convID, userID, userUsername, otherUserID, otherUsername)
+		INSERT INTO conversation_participants (conversation_id, user_id, username)
+		VALUES ($1, $2, $3), ($1, $4, $5)
+		ON CONFLICT (conversation_id, user_id) DO UPDATE SET
+			username = COALESCE(EXCLUDED.username, conversation_participants.username)
+	`, convID, userID, nullableString(userUsername), otherUserID, nullableString(otherUsername))
 	if err != nil {
 		return nil, false, err
+	}
+
+	if jobID != "" {
+		if _, err = tx.Exec(ctx, `
+			UPDATE conversations
+			SET job_id = COALESCE(job_id, $2)
+			WHERE id = $1
+		`, convID, jobID); err != nil {
+			return nil, false, err
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -396,7 +468,7 @@ func (r *ChatRepository) GetOrCreateConversation(ctx context.Context, userID, ot
 	}
 
 	conv, err := r.getConversationByID(ctx, convID, userID)
-	return conv, true, err
+	return conv, created, err
 }
 
 func (r *ChatRepository) getConversationByID(ctx context.Context, convID string, currentUserID string) (*chatv1.Conversation, error) {

@@ -16,10 +16,11 @@ import (
 // UserClient handles communication with the User Service.
 // All lookups use InternalUserService (service-to-service) with X-Service-Name.
 type UserClient struct {
-	internalClient userv1connect.InternalUserServiceClient
-	publicClient   userv1connect.UserServiceClient
-	config         UserClientConfig
-	serviceName    string
+	internalClient         userv1connect.InternalUserServiceClient
+	internalPresenceClient userv1connect.InternalPresenceServiceClient
+	publicClient           userv1connect.UserServiceClient
+	config                 UserClientConfig
+	serviceName            string
 }
 
 // UserClientConfig holds configuration for the user client
@@ -40,6 +41,12 @@ type UserInfo struct {
 	Verified  bool
 }
 
+type PresenceInfo struct {
+	UserID         string
+	State          userv1.PresenceState
+	LastActiveAtMs int64
+}
+
 // NewUserClient creates a new User Service client.
 // GetUser uses InternalUserService so service-to-service calls succeed without user JWT.
 func NewUserClient(cfg UserClientConfig) *UserClient {
@@ -53,6 +60,11 @@ func NewUserClient(cfg UserClientConfig) *UserClient {
 			cfg.BaseURL,
 			connect.WithGRPC(),
 		),
+		internalPresenceClient: userv1connect.NewInternalPresenceServiceClient(
+			httpClient,
+			cfg.BaseURL,
+			connect.WithGRPC(),
+		),
 		publicClient: userv1connect.NewUserServiceClient(
 			httpClient,
 			cfg.BaseURL,
@@ -61,6 +73,34 @@ func NewUserClient(cfg UserClientConfig) *UserClient {
 		config:      cfg,
 		serviceName: cfg.ServiceName,
 	}
+}
+
+func (c *UserClient) GetPresenceEntries(ctx context.Context, userIDs []string) (map[string]*PresenceInfo, error) {
+	if len(userIDs) == 0 {
+		return map[string]*PresenceInfo{}, nil
+	}
+	req := connect.NewRequest(&userv1.GetPresenceEntriesRequest{
+		UserIds: userIDs,
+	})
+	req.Header().Set("X-Service-Name", c.serviceName)
+
+	resp, err := c.internalPresenceClient.GetPresenceEntries(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get presence entries: %w", err)
+	}
+
+	result := make(map[string]*PresenceInfo, len(resp.Msg.Entries))
+	for _, entry := range resp.Msg.Entries {
+		if entry == nil || entry.UserId == "" {
+			continue
+		}
+		result[entry.UserId] = &PresenceInfo{
+			UserID:         entry.UserId,
+			State:          entry.State,
+			LastActiveAtMs: entry.LastActiveAtMs,
+		}
+	}
+	return result, nil
 }
 
 // GetUser retrieves a user by ID (internal endpoint - service-to-service only)

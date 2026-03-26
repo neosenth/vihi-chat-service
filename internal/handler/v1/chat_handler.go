@@ -191,7 +191,14 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	if err != nil {
 		return nil, err
 	}
-	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, req.Msg.GetOtherUserId(), req.Msg.GetJobId())
+	otherUserID := strings.TrimSpace(req.Msg.GetOtherUserId())
+	if otherUserID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("other_user_id is required"))
+	}
+	if otherUserID == userID {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot start a direct conversation with yourself"))
+	}
+	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID, req.Msg.GetJobId())
 	if err != nil {
 		return nil, err
 	}
@@ -434,17 +441,17 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				if h.chatPublisher != nil {
 					shouldPublish := isSmartMessage
 					if !isSmartMessage {
-						// Only publish plain messages when the recipient is offline.
-						// Fail open: if presence check errors, publish so we don't miss notifications.
-						online, err := h.service.GetUserOnlineStatus(ctx, participantID)
+						// Only publish plain messages when the recipient is offline according to
+						// global app presence in user-service. Fail open on lookup errors.
+						online, err := h.repo.IsUserGloballyOnline(ctx, participantID)
 						if err != nil {
-							log.Warn().Err(err).Str("recipient_id", participantID).Msg("Presence check failed for NATS publish decision; publishing (fail open)")
+							log.Warn().Err(err).Str("recipient_id", participantID).Msg("Global presence check failed for NATS publish decision; publishing (fail open)")
 							shouldPublish = true
 						} else if !online {
-							log.Info().Str("recipient_id", participantID).Msg("Recipient offline; publishing chat event to NATS for FCM")
+							log.Info().Str("recipient_id", participantID).Msg("Recipient globally offline; publishing chat event to NATS for FCM")
 							shouldPublish = true
 						} else {
-							log.Info().Str("recipient_id", participantID).Msg("Recipient online; skipping NATS publish for FCM")
+							log.Info().Str("recipient_id", participantID).Msg("Recipient globally online; skipping NATS publish for FCM")
 						}
 					}
 					if shouldPublish {

@@ -97,6 +97,42 @@ func (c *UserClient) GetPresenceEntries(ctx context.Context, userIDs []string) (
 	return result, nil
 }
 
+func (c *UserClient) GetBlockStatus(ctx context.Context, requesterID, targetUserID string) (bool, error) {
+	req := connect.NewRequest(&userv1.GetBlockStatusRequest{
+		RequesterId:  requesterID,
+		TargetUserId: targetUserID,
+	})
+	req.Header().Set("X-Service-Name", c.serviceName)
+	resp, err := c.internalClient.GetBlockStatus(ctx, req)
+	if err != nil {
+		return false, fmt.Errorf("failed to get block status: %w", err)
+	}
+	return resp.Msg.GetBlocked(), nil
+}
+
+func (c *UserClient) BatchGetBlockStatuses(ctx context.Context, requesterID string, targetUserIDs []string) (map[string]bool, error) {
+	if len(targetUserIDs) == 0 {
+		return map[string]bool{}, nil
+	}
+	req := connect.NewRequest(&userv1.BatchGetBlockStatusesRequest{
+		RequesterId:   requesterID,
+		TargetUserIds: targetUserIDs,
+	})
+	req.Header().Set("X-Service-Name", c.serviceName)
+	resp, err := c.internalClient.BatchGetBlockStatuses(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to batch get block statuses: %w", err)
+	}
+	result := make(map[string]bool, len(resp.Msg.GetEntries()))
+	for _, entry := range resp.Msg.GetEntries() {
+		if entry == nil || entry.GetTargetUserId() == "" {
+			continue
+		}
+		result[entry.GetTargetUserId()] = entry.GetBlocked()
+	}
+	return result, nil
+}
+
 // GetUser retrieves a user by ID (internal endpoint - service-to-service only)
 func (c *UserClient) GetUser(ctx context.Context, userID string) (*UserInfo, error) {
 	req := connect.NewRequest(&userv1.GetUserRequest{

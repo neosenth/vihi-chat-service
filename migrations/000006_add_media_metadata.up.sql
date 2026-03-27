@@ -1,2 +1,0 @@
-ALTER TABLE messages
-ADD COLUMN IF NOT EXISTS media_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;

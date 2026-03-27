@@ -28,8 +28,8 @@ type ChatRepository struct {
 	userClient *client.UserClient
 }
 
-type SharedVideoItem struct {
-	VideoID        string
+type SharedContentItem struct {
+	ContentID      string
 	SharedByUserID string
 	SharedAtMs     int64
 }
@@ -79,6 +79,28 @@ func (r *ChatRepository) IsUserGloballyOnline(ctx context.Context, userID string
 	return entry.State == userv1.PresenceState_PRESENCE_STATE_ONLINE, nil
 }
 
+func (r *ChatRepository) IsBlockedEither(ctx context.Context, userID, otherUserID string) (bool, error) {
+	if r.userClient == nil {
+		return false, nil
+	}
+	return r.userClient.GetBlockStatus(ctx, strings.TrimSpace(userID), strings.TrimSpace(otherUserID))
+}
+
+func (r *ChatRepository) GetBlockedParticipantMap(ctx context.Context, userID string, participantIDs []string) (map[string]bool, error) {
+	if r.userClient == nil || len(participantIDs) == 0 {
+		return map[string]bool{}, nil
+	}
+	targets := make([]string, 0, len(participantIDs))
+	for _, participantID := range participantIDs {
+		participantID = strings.TrimSpace(participantID)
+		if participantID == "" || participantID == strings.TrimSpace(userID) {
+			continue
+		}
+		targets = append(targets, participantID)
+	}
+	return r.userClient.BatchGetBlockStatuses(ctx, strings.TrimSpace(userID), targets)
+}
+
 func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
 	switch messageTypeStr {
 	case "MESSAGE_TYPE_TEXT":
@@ -87,8 +109,8 @@ func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
 		return chatv1.MessageType_MESSAGE_TYPE_IMAGE
 	case "MESSAGE_TYPE_VIDEO":
 		return chatv1.MessageType_MESSAGE_TYPE_VIDEO
-	case "MESSAGE_TYPE_VIDEO_SHARE":
-		return chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE
+	case "MESSAGE_TYPE_CONTENT_SHARE":
+		return chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE
 	case "MESSAGE_TYPE_DOCUMENT":
 		return chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 	case "MESSAGE_TYPE_LOCATION":
@@ -108,7 +130,7 @@ func messagePreviewText(content, messageTypeStr string) string {
 	switch messageTypeFromString(messageTypeStr) {
 	case chatv1.MessageType_MESSAGE_TYPE_IMAGE:
 		return "sent a photo"
-	case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+	case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 		return "sent a video"
 	case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
 		return "sent a document"
@@ -702,16 +724,16 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 		updatedAt = createdAt
 	}
 
-	// Handle null media URLs and optional video_share_id
-	var mediaURL, mediaThumbnailURL, videoShareID interface{}
+	// Handle null media URLs and optional content_share_id
+	var mediaURL, mediaThumbnailURL, contentShareID interface{}
 	if msg.MediaUrl != "" {
 		mediaURL = msg.MediaUrl
 	}
 	if msg.MediaThumbnailUrl != "" {
 		mediaThumbnailURL = msg.MediaThumbnailUrl
 	}
-	if msg.VideoShareId != "" {
-		videoShareID = msg.VideoShareId
+	if msg.ContentShareId != "" {
+		contentShareID = msg.ContentShareId
 	}
 	var smartCardJSON, jobID interface{}
 	if msg.GetSmartCard() != nil {
@@ -749,13 +771,13 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	_, err = r.db.Exec(ctx, `
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
-            media_url, media_thumbnail_url, video_share_id,
+            media_url, media_thumbnail_url, content_share_id,
             media_metadata, smart_card, job_id, visible_to_user_id,
             workflow_instance_id, smart_projection_key, smart_version,
             created_at, updated_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
-		msg.MessageType.String(), mediaURL, mediaThumbnailURL, videoShareID,
+		msg.MessageType.String(), mediaURL, mediaThumbnailURL, contentShareID,
 		mediaMetadataJSON, smartCardJSON, jobID, visibleTo,
 		workflowInstanceID, smartProjectionKey, msg.GetSmartVersion(), createdAt, updatedAt)
 	return err
@@ -764,7 +786,7 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-               m.media_url, m.media_thumbnail_url, m.video_share_id,
+               m.media_url, m.media_thumbnail_url, m.content_share_id,
                m.media_metadata, m.smart_card, m.job_id, m.visible_to_user_id,
                m.workflow_instance_id, m.smart_projection_key, m.smart_version,
                m.created_at, m.updated_at,
@@ -774,7 +796,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
         WHERE m.conversation_id = $1 AND m.is_deleted = false
           AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $4)
         GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.video_share_id,
+                 m.media_url, m.media_thumbnail_url, m.content_share_id,
                  m.media_metadata, m.smart_card, m.job_id, m.visible_to_user_id,
                  m.workflow_instance_id, m.smart_projection_key, m.smart_version,
                  m.created_at, m.updated_at
@@ -813,7 +835,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var readBy []string
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
-		var mediaUrl, mediaThumbnailUrl, videoShareID sql.NullString
+		var mediaUrl, mediaThumbnailUrl, contentShareID sql.NullString
 		var mediaMetadataRaw []byte
 		var smartCardRaw []byte
 		var jobID sql.NullString
@@ -824,7 +846,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &videoShareID, &mediaMetadataRaw,
+			&mediaThumbnailUrl, &contentShareID, &mediaMetadataRaw,
 			&smartCardRaw, &jobID, &visibleTo,
 			&workflowInstanceID, &smartProjectionKey, &smartVersion,
 			&createdAt, &updatedAt, &readBy)
@@ -842,15 +864,15 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 			msg.Content = content.String
 		}
 
-		// Handle nullable media URLs and video_share_id
+		// Handle nullable media URLs and content_share_id
 		if mediaUrl.Valid {
 			msg.MediaUrl = mediaUrl.String
 		}
 		if mediaThumbnailUrl.Valid {
 			msg.MediaThumbnailUrl = mediaThumbnailUrl.String
 		}
-		if videoShareID.Valid {
-			msg.VideoShareId = videoShareID.String
+		if contentShareID.Valid {
+			msg.ContentShareId = contentShareID.String
 		}
 		msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 		if jobID.Valid {
@@ -933,7 +955,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, messageID string) (*chatv1.Message, error) {
 	row := r.db.QueryRow(ctx, `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.video_share_id,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id,
 		       m.media_metadata, m.smart_card, m.job_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		       m.created_at, m.updated_at,
@@ -942,7 +964,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		LEFT JOIN message_reads mr ON m.id = mr.message_id
 		WHERE m.id = $1::uuid AND m.conversation_id = $2::uuid AND m.is_deleted = false
 		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		         m.media_url, m.media_thumbnail_url, m.video_share_id, m.media_metadata,
+		         m.media_url, m.media_thumbnail_url, m.content_share_id, m.media_metadata,
 		         m.smart_card, m.job_id, m.visible_to_user_id,
 		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		         m.created_at, m.updated_at
@@ -952,7 +974,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var readBy []string
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
-	var mediaURL, mediaThumbnailURL, videoShareID sql.NullString
+	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
 	var mediaMetadataRaw []byte
 	var smartCardRaw []byte
 	var jobID sql.NullString
@@ -963,7 +985,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
-		&mediaThumbnailURL, &videoShareID, &mediaMetadataRaw,
+		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
 		&smartCardRaw, &jobID, &visibleTo,
 		&workflowInstanceID, &smartProjectionKey, &smartVersion,
 		&createdAt, &updatedAt, &readBy); err != nil {
@@ -982,8 +1004,8 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	if mediaThumbnailURL.Valid {
 		msg.MediaThumbnailUrl = mediaThumbnailURL.String
 	}
-	if videoShareID.Valid {
-		msg.VideoShareId = videoShareID.String
+	if contentShareID.Valid {
+		msg.ContentShareId = contentShareID.String
 	}
 	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 	if jobID.Valid {
@@ -1162,7 +1184,7 @@ func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1
 func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversationID, projectionKey, visibleToUserID string) (*chatv1.Message, error) {
 	query := `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.video_share_id,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id,
 		       m.media_metadata, m.smart_card, m.job_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		       m.created_at, m.updated_at,
@@ -1181,7 +1203,7 @@ func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversa
 	}
 	query += `
 		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		         m.media_url, m.media_thumbnail_url, m.video_share_id, m.media_metadata,
+		         m.media_url, m.media_thumbnail_url, m.content_share_id, m.media_metadata,
 		         m.smart_card, m.job_id, m.visible_to_user_id,
 		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		         m.created_at, m.updated_at
@@ -1194,7 +1216,7 @@ func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversa
 	var readBy []string
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
-	var mediaURL, mediaThumbnailURL, videoShareID sql.NullString
+	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
 	var mediaMetadataRaw []byte
 	var smartCardRaw []byte
 	var jobID sql.NullString
@@ -1204,7 +1226,7 @@ func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversa
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
-		&mediaThumbnailURL, &videoShareID, &mediaMetadataRaw,
+		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
 		&smartCardRaw, &jobID, &visibleTo,
 		&workflowInstanceID, &smartProjectionKey, &smartVersion,
 		&createdAt, &updatedAt, &readBy); err != nil {
@@ -1222,8 +1244,8 @@ func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversa
 	if mediaThumbnailURL.Valid {
 		msg.MediaThumbnailUrl = mediaThumbnailURL.String
 	}
-	if videoShareID.Valid {
-		msg.VideoShareId = videoShareID.String
+	if contentShareID.Valid {
+		msg.ContentShareId = contentShareID.String
 	}
 	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 	if jobID.Valid {
@@ -1255,12 +1277,12 @@ func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversa
 	return &msg, nil
 }
 
-func (r *ChatRepository) ListConversationSharedVideos(
+func (r *ChatRepository) ListConversationSharedContents(
 	ctx context.Context,
 	convID string,
 	pagination *commonv1.PaginationRequest,
-	pivotVideoID string,
-) ([]SharedVideoItem, bool, error) {
+	pivotContentID string,
+) ([]SharedContentItem, bool, error) {
 	if pagination == nil {
 		pagination = &commonv1.PaginationRequest{Page: 1, PageSize: 20}
 	}
@@ -1268,9 +1290,9 @@ func (r *ChatRepository) ListConversationSharedVideos(
 	if limit <= 0 {
 		limit = 20
 	}
-	const maxSharedVideosPageSize = 100
-	if limit > maxSharedVideosPageSize {
-		limit = maxSharedVideosPageSize
+	const maxSharedContentPageSize = 100
+	if limit > maxSharedContentPageSize {
+		limit = maxSharedContentPageSize
 	}
 	offset := (pagination.GetPage() - 1) * limit
 	if offset < 0 {
@@ -1278,48 +1300,48 @@ func (r *ChatRepository) ListConversationSharedVideos(
 	}
 	queryLimit := limit + 1
 
-	// Deduplicate by video_share_id per conversation using latest message timestamp.
-	// Optional pivotVideoID is prioritized on first page without changing overall ordering guarantees.
+	// Deduplicate by content_share_id per conversation using latest message timestamp.
+	// Optional pivotContentID is prioritized on first page without changing overall ordering guarantees.
 	query := `
 		WITH dedup AS (
 			SELECT
-				m.video_share_id,
+				m.content_share_id,
 				MAX(m.created_at) AS shared_at,
 				(array_agg(m.sender_id ORDER BY m.created_at DESC))[1] AS shared_by_user_id
 			FROM messages m
 			WHERE m.conversation_id = $1::uuid
 			  AND m.is_deleted = false
-			  AND m.message_type = 'MESSAGE_TYPE_VIDEO_SHARE'
-			  AND m.video_share_id IS NOT NULL
-			  AND m.video_share_id <> ''
-			GROUP BY m.video_share_id
+			  AND m.message_type = 'MESSAGE_TYPE_CONTENT_SHARE'
+			  AND m.content_share_id IS NOT NULL
+			  AND m.content_share_id <> ''
+			GROUP BY m.content_share_id
 		)
 		SELECT
-			d.video_share_id,
+			d.content_share_id,
 			d.shared_by_user_id,
 			d.shared_at
 		FROM dedup d
 		ORDER BY
-			CASE WHEN $4 <> '' AND d.video_share_id = $4 THEN 0 ELSE 1 END ASC,
+			CASE WHEN $4 <> '' AND d.content_share_id = $4 THEN 0 ELSE 1 END ASC,
 			d.shared_at DESC
 		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset, pivotVideoID)
+	rows, err := r.db.Query(ctx, query, convID, queryLimit, offset, pivotContentID)
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
 
-	items := make([]SharedVideoItem, 0, limit)
+	items := make([]SharedContentItem, 0, limit)
 	for rows.Next() {
-		var videoID, sharedByUserID string
+		var contentID, sharedByUserID string
 		var sharedAt time.Time
-		if err := rows.Scan(&videoID, &sharedByUserID, &sharedAt); err != nil {
+		if err := rows.Scan(&contentID, &sharedByUserID, &sharedAt); err != nil {
 			return nil, false, err
 		}
-		items = append(items, SharedVideoItem{
-			VideoID:        videoID,
+		items = append(items, SharedContentItem{
+			ContentID:      contentID,
 			SharedByUserID: sharedByUserID,
 			SharedAtMs:     sharedAt.UnixMilli(),
 		})

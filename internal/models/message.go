@@ -15,7 +15,7 @@ type Message struct {
 	MediaMetadata     map[string]string
 	Location          *Location
 	File              *File
-	VideoShareID      string
+	ContentShareID    string
 	ReplyToID         string
 	ReplyTo           *Message
 	IsDeleted         bool
@@ -32,7 +32,7 @@ const (
 	MessageTypeText        MessageType = "MESSAGE_TYPE_TEXT"
 	MessageTypeImage       MessageType = "MESSAGE_TYPE_IMAGE"
 	MessageTypeVideo       MessageType = "MESSAGE_TYPE_VIDEO"
-	MessageTypeVideoShare  MessageType = "MESSAGE_TYPE_VIDEO_SHARE"
+	MessageTypeContentShare MessageType = "MESSAGE_TYPE_CONTENT_SHARE"
 	MessageTypeFile        MessageType = "MESSAGE_TYPE_DOCUMENT"
 	MessageTypeLocation    MessageType = "MESSAGE_TYPE_LOCATION"
 )

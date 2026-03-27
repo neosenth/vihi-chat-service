@@ -58,6 +58,27 @@ func userIDFromContext(ctx context.Context) (string, error) {
 	return userID, nil
 }
 
+func conversationBlockedError() error {
+	return connect.NewError(connect.CodePermissionDenied, errors.New("conversation is blocked"))
+}
+
+func (h *ChatHandler) ensureConversationAllowed(ctx context.Context, userID string, participantIDs []string) error {
+	blockedMap, err := h.repo.GetBlockedParticipantMap(ctx, userID, participantIDs)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("check block status: %w", err))
+	}
+	for _, participantID := range participantIDs {
+		participantID = strings.TrimSpace(participantID)
+		if participantID == "" || participantID == strings.TrimSpace(userID) {
+			continue
+		}
+		if blockedMap[participantID] {
+			return conversationBlockedError()
+		}
+	}
+	return nil
+}
+
 func allowedMediaHost(rawDomain string) string {
 	trimmed := strings.TrimSpace(rawDomain)
 	if trimmed == "" {
@@ -134,7 +155,7 @@ func validateMessageMediaURLs(msgType chatv1.MessageType, mediaURL, thumbURL, cd
 		}
 	case chatv1.MessageType_MESSAGE_TYPE_TEXT,
 		chatv1.MessageType_MESSAGE_TYPE_SMART,
-		chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+		chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 		if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(thumbURL) != "" {
 			return errors.New("message type does not allow media URLs")
 		}
@@ -214,6 +235,13 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	if otherUserID == userID {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("cannot start a direct conversation with yourself"))
 	}
+	blocked, err := h.repo.IsBlockedEither(ctx, userID, otherUserID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("check block status: %w", err))
+	}
+	if blocked {
+		return nil, conversationBlockedError()
+	}
 	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID, req.Msg.GetJobId())
 	if err != nil {
 		return nil, err
@@ -290,14 +318,14 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 
-	// Video share: require valid video_share_id (UUID) when type is VIDEO_SHARE
-	videoShareID := strings.TrimSpace(req.Msg.GetVideoShareId())
-	if msgType == chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE {
-		if videoShareID == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("video_share_id required for VIDEO_SHARE message"))
+	// Content share: require valid content_share_id (UUID) when type is CONTENT_SHARE
+	contentShareID := strings.TrimSpace(req.Msg.GetContentShareId())
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE {
+		if contentShareID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id required for CONTENT_SHARE message"))
 		}
-		if _, err := uuid.Parse(videoShareID); err != nil {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("video_share_id must be a valid UUID"))
+		if _, err := uuid.Parse(contentShareID); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id must be a valid UUID"))
 		}
 	}
 
@@ -314,6 +342,9 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 	participants, pErr := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
 	if pErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", pErr))
+	}
+	if err := h.ensureConversationAllowed(ctx, userID, participants); err != nil {
+		return nil, err
 	}
 	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
 	visibleTo := strings.TrimSpace(req.Msg.GetVisibleToUserId())
@@ -346,7 +377,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		MediaUrl:          mediaURL,
 		MediaThumbnailUrl: thumbURL,
 		MediaMetadata:     req.Msg.GetMediaMetadata(),
-		VideoShareId:      videoShareID,
+		ContentShareId:    contentShareID,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
@@ -427,7 +458,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 			switch msgType {
 			case chatv1.MessageType_MESSAGE_TYPE_IMAGE:
 				contentPreview = "sent a photo"
-			case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_VIDEO_SHARE:
+			case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 				contentPreview = "sent a video"
 			case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
 				contentPreview = "sent a document"
@@ -764,7 +795,7 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(&chatv1.UpsertSmartCardResponse{Message: stored}), nil
 }
 
-func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedVideosRequest]) (*connect.Response[chatv1.ListConversationSharedVideosResponse], error) {
+func (h *ChatHandler) ListConversationSharedContents(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedContentsRequest]) (*connect.Response[chatv1.ListConversationSharedContentsResponse], error) {
 	userID, err := userIDFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -777,23 +808,23 @@ func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *con
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
 	}
 
-	items, hasNext, err := h.repo.ListConversationSharedVideos(
+	items, hasNext, err := h.repo.ListConversationSharedContents(
 		ctx,
 		req.Msg.GetConversationId(),
 		req.Msg.GetPagination(),
-		strings.TrimSpace(req.Msg.GetPivotVideoId()),
+		strings.TrimSpace(req.Msg.GetPivotContentId()),
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	respItems := make([]*chatv1.SharedVideoItem, 0, len(items))
+	respItems := make([]*chatv1.SharedContentItem, 0, len(items))
 	for _, it := range items {
-		if it.VideoID == "" {
+		if it.ContentID == "" {
 			continue
 		}
-		respItems = append(respItems, &chatv1.SharedVideoItem{
-			VideoId:        it.VideoID,
+		respItems = append(respItems, &chatv1.SharedContentItem{
+			ContentId:      it.ContentID,
 			SharedByUserId: it.SharedByUserID,
 			SharedAt:       it.SharedAtMs,
 		})
@@ -806,7 +837,7 @@ func (h *ChatHandler) ListConversationSharedVideos(ctx context.Context, req *con
 		HasNext:     hasNext,
 		HasPrevious: paginationReq.GetPage() > 1,
 	}
-	return connect.NewResponse(&chatv1.ListConversationSharedVideosResponse{
+	return connect.NewResponse(&chatv1.ListConversationSharedContentsResponse{
 		Items:      respItems,
 		Pagination: paginationResp,
 	}), nil
@@ -1030,6 +1061,9 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 			}
 			participants, err := h.repo.GetConversationParticipants(ctx, conversationID)
 			if err != nil {
+				continue
+			}
+			if err := h.ensureConversationAllowed(ctx, userID, participants); err != nil {
 				continue
 			}
 			var recipientIDs []string

@@ -19,7 +19,7 @@ import (
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
-	jobv1 "git.xsenth.com/neosenth/vihi-gen-go/job/v1"
+	gigv1 "git.xsenth.com/neosenth/vihi-gen-go/gig/v1"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
@@ -106,7 +106,7 @@ func validateCDNURL(raw string, expectedHost string) bool {
 	return host != "" && host == expectedHost
 }
 
-func marshalWorkflowCardJSON(card *jobv1.WorkflowCard) string {
+func marshalWorkflowCardJSON(card *gigv1.WorkflowCard) string {
 	if card == nil {
 		return ""
 	}
@@ -242,7 +242,7 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	if blocked {
 		return nil, conversationBlockedError()
 	}
-	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID, req.Msg.GetJobId())
+	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID, req.Msg.GetGigId())
 	if err != nil {
 		return nil, err
 	}
@@ -329,10 +329,10 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 	}
 
-	// Smart message: require job_id and a typed workflow card.
+	// Smart message: require gig_id and a typed workflow card.
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_SMART {
-		if strings.TrimSpace(req.Msg.GetJobId()) == "" {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id required for MESSAGE_TYPE_SMART"))
+		if strings.TrimSpace(req.Msg.GetGigId()) == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("gig_id required for MESSAGE_TYPE_SMART"))
 		}
 		if req.Msg.GetSmartCard() == nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_card required for MESSAGE_TYPE_SMART"))
@@ -382,7 +382,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		UpdatedAt:         now,
 	}
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_SMART {
-		msg.JobId = strings.TrimSpace(req.Msg.GetJobId())
+		msg.GigId = strings.TrimSpace(req.Msg.GetGigId())
 		msg.WorkflowInstanceId = strings.TrimSpace(req.Msg.GetWorkflowInstanceId())
 		msg.SmartProjectionKey = strings.TrimSpace(req.Msg.GetSmartProjectionKey())
 		msg.SmartVersion = req.Msg.GetSmartVersion()
@@ -539,7 +539,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 							ThumbnailURL:         thumbnailURL,
 							MessageType:          msg.MessageType.String(),
 							SmartCard:            marshalWorkflowCardJSON(msg.GetSmartCard()),
-							JobID:                msg.GetJobId(),
+							GigID:                msg.GetGigId(),
 							NotificationEligible: notificationEligible,
 							NotificationKind:     notificationKind,
 							Timestamp:            msg.CreatedAt,
@@ -679,7 +679,7 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		ConversationId:     convID,
 		SenderId:           userID,
 		MessageType:        chatv1.MessageType_MESSAGE_TYPE_SMART,
-		JobId:              strings.TrimSpace(req.Msg.GetJobId()),
+		GigId:              strings.TrimSpace(req.Msg.GetGigId()),
 		WorkflowInstanceId: strings.TrimSpace(req.Msg.GetWorkflowInstanceId()),
 		SmartProjectionKey: strings.TrimSpace(req.Msg.GetSmartProjectionKey()),
 		SmartVersion:       req.Msg.GetSmartVersion(),
@@ -688,8 +688,8 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		UpdatedAt:          now,
 	}
 	eventID := strings.TrimSpace(req.Msg.GetEventId())
-	if msg.JobId == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id is required"))
+	if msg.GigId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("gig_id is required"))
 	}
 	if msg.WorkflowInstanceId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workflow_instance_id is required"))
@@ -712,8 +712,8 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 	if cardProjectionKey := strings.TrimSpace(msg.SmartCard.GetProjectionKey()); cardProjectionKey != "" && cardProjectionKey != msg.SmartProjectionKey {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("smart_projection_key must match smart_card.projection_key"))
 	}
-	if cardJobID := strings.TrimSpace(msg.SmartCard.GetJobId()); cardJobID != "" && msg.JobId != "" && cardJobID != msg.JobId {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("job_id must match smart_card.job_id"))
+	if cardGigID := strings.TrimSpace(msg.SmartCard.GetGigId()); cardGigID != "" && msg.GigId != "" && cardGigID != msg.GigId {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("gig_id must match smart_card.gig_id"))
 	}
 	if visibleTo != "" {
 		v := visibleTo
@@ -782,7 +782,7 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 				ThumbnailURL:         strings.TrimSpace(stored.GetMediaUrl()),
 				MessageType:          stored.MessageType.String(),
 				SmartCard:            marshalWorkflowCardJSON(stored.GetSmartCard()),
-				JobID:                stored.GetJobId(),
+				GigID:                stored.GetGigId(),
 				NotificationEligible: true,
 				NotificationKind:     "smart_message",
 				Timestamp:            stored.GetUpdatedAt(),

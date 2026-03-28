@@ -16,7 +16,7 @@ END $$;
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     type VARCHAR(20) NOT NULL,
-    job_id VARCHAR(255),
+    gig_id VARCHAR(255),
     direct_user_low VARCHAR(255),
     direct_user_high VARCHAR(255),
     created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -38,9 +38,9 @@ CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id
     ON conversation_participants(user_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id
     ON conversation_participants(conversation_id);
-CREATE INDEX IF NOT EXISTS idx_conversations_job_id
-    ON conversations(job_id)
-    WHERE job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_gig_id
+    ON conversations(gig_id)
+    WHERE gig_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_direct_pair_unique
     ON conversations(type, direct_user_low, direct_user_high);
 CREATE INDEX IF NOT EXISTS idx_conversations_direct_pair_lookup
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS messages (
     location_data JSONB,
     file_data JSONB,
     smart_card JSONB,
-    job_id VARCHAR(255),
+    gig_id VARCHAR(255),
     visible_to_user_id VARCHAR(255),
     workflow_instance_id UUID,
     smart_projection_key VARCHAR(160),
@@ -83,9 +83,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_location_data
     ON messages USING GIN (location_data);
 CREATE INDEX IF NOT EXISTS idx_messages_file_data
     ON messages USING GIN (file_data);
-CREATE INDEX IF NOT EXISTS idx_messages_job_id
-    ON messages(job_id)
-    WHERE job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_gig_id
+    ON messages(gig_id)
+    WHERE gig_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_visible_to_user_id
     ON messages(visible_to_user_id)
     WHERE visible_to_user_id IS NOT NULL;

@@ -53,7 +53,7 @@ type ChatMessageEvent struct {
 	ThumbnailURL         string `json:"thumbnail_url,omitempty"`
 	MessageType          string `json:"message_type"`
 	SmartCard            string `json:"smart_card,omitempty"`
-	JobID                string `json:"job_id,omitempty"`
+	GigID                string `json:"gig_id,omitempty"`
 	NotificationEligible bool   `json:"notification_eligible,omitempty"`
 	NotificationKind     string `json:"notification_kind,omitempty"`
 	Timestamp            int64  `json:"timestamp"`

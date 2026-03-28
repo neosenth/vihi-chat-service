@@ -22,7 +22,7 @@ const (
 	HeaderActingUserID = "X-Acting-User-ID"
 	HeaderTargetUserID = "X-Target-User-ID"
 
-	allowedSmartCardCallerService = "job-service"
+	allowedSmartCardCallerService = "gig-service"
 )
 
 var _ chatv1connect.InternalChatServiceHandler = (*InternalChatHandler)(nil)
@@ -85,7 +85,7 @@ func (h *InternalChatHandler) UpsertSmartCardInternal(
 ) (*connect.Response[chatv1.UpsertSmartCardResponse], error) {
 	caller := strings.TrimSpace(req.Header().Get(middleware.HeaderServiceName))
 	if caller != allowedSmartCardCallerService {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only job-service may upsert smart cards"))
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only gig-service may upsert smart cards"))
 	}
 	actingUserID := strings.TrimSpace(req.Header().Get(HeaderActingUserID))
 	if actingUserID == "" {

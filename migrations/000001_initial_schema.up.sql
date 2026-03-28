@@ -1,18 +1,3 @@
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_user WHERE usename = current_user AND usesuper = true) THEN
-        CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;
-        CREATE EXTENSION IF NOT EXISTS pgcrypto;
-    ELSE
-        IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb') THEN
-            RAISE NOTICE 'TimescaleDB extension not found and user % does not have permissions to create it. Ensure it is installed by an admin.', current_user;
-        END IF;
-        IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
-            RAISE NOTICE 'Extension "pgcrypto" not found and user % does not have permissions to create it.', current_user;
-        END IF;
-    END IF;
-END $$;
-
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     type VARCHAR(20) NOT NULL,
@@ -72,8 +57,6 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (id, created_at)
 );
-
-SELECT create_hypertable('messages', 'created_at', if_not_exists => TRUE);
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
     ON messages(conversation_id, created_at DESC);

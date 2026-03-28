@@ -20,9 +20,8 @@ RUN go mod download
 # Copy source code
 COPY . .
 
-# Build the application and admin tooling
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/bin/vihi-chat-service ./cmd/server && \
-    CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/bin/rebuild-workflow-state ./cmd/rebuild-workflow-state
+# Build the application
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /app/bin/vihi-chat-service ./cmd/server
 
 # Migrate stage - get golang-migrate binary
 FROM migrate/migrate:v4.19.1 AS migrate
@@ -42,7 +41,6 @@ WORKDIR /app
 
 # Copy binary from builder
 COPY --from=builder /app/bin/vihi-chat-service .
-COPY --from=builder /app/bin/rebuild-workflow-state .
 
 # Copy migrations (for running migrations)
 COPY --from=builder /app/migrations ./migrations

@@ -1638,3 +1638,7 @@ func (r *ChatRepository) DeleteConversation(ctx context.Context, conversationID,
 func (r *ChatRepository) Close() {
 	r.db.Close()
 }
+
+func (r *ChatRepository) Ping(ctx context.Context) error {
+	return r.db.Ping(ctx)
+}

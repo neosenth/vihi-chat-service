@@ -15,9 +15,10 @@ import (
 
 // Procedure paths for internal RPCs (used by config.InternalEndpoints and auth).
 const (
-	InternalGetOrCreateConversationProcedure = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
-	InternalSendMessageProcedure             = "/chat.v1.InternalChatService/SendMessageInternal"
-	InternalUpsertSmartCardProcedure         = "/chat.v1.InternalChatService/UpsertSmartCardInternal"
+	InternalGetOrCreateConversationProcedure  = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
+	InternalSendMessageProcedure              = "/chat.v1.InternalChatService/SendMessageInternal"
+	InternalUpsertSmartCardProcedure          = "/chat.v1.InternalChatService/UpsertSmartCardInternal"
+	InternalUpsertWorkflowProjectionProcedure = "/chat.v1.InternalChatService/UpsertWorkflowProjectionInternal"
 
 	HeaderActingUserID = "X-Acting-User-ID"
 	HeaderTargetUserID = "X-Target-User-ID"
@@ -103,4 +104,30 @@ func (h *InternalChatHandler) UpsertSmartCardInternal(
 
 	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
 	return h.chatHandler.UpsertSmartCard(ctx, req)
+}
+
+func (h *InternalChatHandler) UpsertWorkflowProjectionInternal(
+	ctx context.Context,
+	req *connect.Request[chatv1.UpsertWorkflowProjectionRequest],
+) (*connect.Response[chatv1.UpsertWorkflowProjectionResponse], error) {
+	caller := strings.TrimSpace(req.Header().Get(middleware.HeaderServiceName))
+	if caller != allowedSmartCardCallerService {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only gig-service may upsert workflow projections"))
+	}
+	actingUserID := strings.TrimSpace(req.Header().Get(HeaderActingUserID))
+	if actingUserID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID is required"))
+	}
+	if _, err := uuid.Parse(actingUserID); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID must be a valid UUID"))
+	}
+	targetUserID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+	if targetUserID != "" {
+		if _, err := uuid.Parse(targetUserID); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a valid UUID"))
+		}
+	}
+
+	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
+	return h.chatHandler.UpsertWorkflowProjection(ctx, req)
 }

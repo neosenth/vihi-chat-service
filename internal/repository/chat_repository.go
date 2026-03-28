@@ -790,16 +790,11 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
                m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
                m.workflow_instance_id, m.smart_projection_key, m.smart_version,
                m.created_at, m.updated_at,
-               COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
+               COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
+               COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
         FROM messages m
-        LEFT JOIN message_reads mr ON m.id = mr.message_id
         WHERE m.conversation_id = $1 AND m.is_deleted = false
           AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $4)
-        GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-                 m.media_url, m.media_thumbnail_url, m.content_share_id,
-                 m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
-                 m.workflow_instance_id, m.smart_projection_key, m.smart_version,
-                 m.created_at, m.updated_at
         ORDER BY m.created_at DESC
         LIMIT $2 OFFSET $3
     `
@@ -832,7 +827,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 
 	for rows.Next() {
 		var msg chatv1.Message
-		var readBy []string
+		var deliveredBy, readBy []string
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl, contentShareID sql.NullString
@@ -849,7 +844,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 			&mediaThumbnailUrl, &contentShareID, &mediaMetadataRaw,
 			&smartCardRaw, &gigID, &visibleTo,
 			&workflowInstanceID, &smartProjectionKey, &smartVersion,
-			&createdAt, &updatedAt, &readBy)
+			&createdAt, &updatedAt, &deliveredBy, &readBy)
 		if err != nil {
 			return nil, false, err
 		}
@@ -898,6 +893,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		msg.CreatedAt = createdAt.UnixMilli()
 		msg.UpdatedAt = updatedAt.UnixMilli()
 
+		msg.DeliveredBy = deliveredBy
 		msg.ReadBy = readBy
 		hydrateSmartCard(&msg, string(smartCardRaw))
 		messages = append(messages, &msg)
@@ -959,19 +955,14 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		       m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
 		       m.created_at, m.updated_at,
-		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
+		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
+		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
 		FROM messages m
-		LEFT JOIN message_reads mr ON m.id = mr.message_id
 		WHERE m.id = $1::uuid AND m.conversation_id = $2::uuid AND m.is_deleted = false
-		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		         m.media_url, m.media_thumbnail_url, m.content_share_id, m.media_metadata,
-		         m.smart_card, m.gig_id, m.visible_to_user_id,
-		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
-		         m.created_at, m.updated_at
 	`, messageID, conversationID)
 
 	var msg chatv1.Message
-	var readBy []string
+	var deliveredBy, readBy []string
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
 	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
@@ -988,7 +979,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
 		&smartCardRaw, &gigID, &visibleTo,
 		&workflowInstanceID, &smartProjectionKey, &smartVersion,
-		&createdAt, &updatedAt, &readBy); err != nil {
+		&createdAt, &updatedAt, &deliveredBy, &readBy); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -1029,6 +1020,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 
 	msg.CreatedAt = createdAt.UnixMilli()
 	msg.UpdatedAt = updatedAt.UnixMilli()
+	msg.DeliveredBy = deliveredBy
 	msg.ReadBy = readBy
 	hydrateSmartCard(&msg, string(smartCardRaw))
 
@@ -1041,239 +1033,6 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
 	}
 
-	return &msg, nil
-}
-
-func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1.Message) (*chatv1.Message, bool, error) {
-	if msg == nil {
-		return nil, false, errors.New("message is required")
-	}
-	if strings.TrimSpace(msg.GetConversationId()) == "" {
-		return nil, false, errors.New("conversation_id is required")
-	}
-	if strings.TrimSpace(msg.GetSmartProjectionKey()) == "" {
-		return nil, false, errors.New("smart_projection_key is required")
-	}
-	if msg.GetSmartCard() == nil {
-		return nil, false, errors.New("smart_card is required")
-	}
-	if strings.TrimSpace(msg.GetWorkflowInstanceId()) == "" {
-		return nil, false, errors.New("workflow_instance_id is required")
-	}
-	if msg.GetSmartVersion() <= 0 {
-		if msg.GetSmartCard().GetVersion() > 0 {
-			msg.SmartVersion = msg.GetSmartCard().GetVersion()
-		} else {
-			return nil, false, errors.New("smart_version is required")
-		}
-	}
-	if card := msg.GetSmartCard(); card != nil {
-		if card.GetVersion() > 0 && card.GetVersion() != msg.GetSmartVersion() {
-			return nil, false, errors.New("smart_version must match smart_card.version")
-		}
-		if cardWorkflowID := strings.TrimSpace(card.GetWorkflowInstanceId()); cardWorkflowID != "" && cardWorkflowID != strings.TrimSpace(msg.GetWorkflowInstanceId()) {
-			return nil, false, errors.New("workflow_instance_id must match smart_card.workflow_instance_id")
-		}
-		if cardProjectionKey := strings.TrimSpace(card.GetProjectionKey()); cardProjectionKey != "" && cardProjectionKey != strings.TrimSpace(msg.GetSmartProjectionKey()) {
-			return nil, false, errors.New("smart_projection_key must match smart_card.projection_key")
-		}
-		if cardGigID := strings.TrimSpace(card.GetGigId()); cardGigID != "" && strings.TrimSpace(msg.GetGigId()) != "" && cardGigID != strings.TrimSpace(msg.GetGigId()) {
-			return nil, false, errors.New("gig_id must match smart_card.gig_id")
-		}
-	}
-	payload, err := marshalSmartCard(msg.GetSmartCard())
-	if err != nil {
-		return nil, false, err
-	}
-	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
-
-	createdAt := time.UnixMilli(msg.CreatedAt)
-	updatedAt := time.UnixMilli(msg.UpdatedAt)
-	if msg.CreatedAt == 0 {
-		createdAt = time.Now().UTC()
-	}
-	if msg.UpdatedAt == 0 {
-		updatedAt = createdAt
-	}
-
-	var visibleTo interface{}
-	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
-		visibleTo = v
-	}
-	var gigID interface{}
-	if v := strings.TrimSpace(msg.GetGigId()); v != "" {
-		gigID = v
-	}
-
-	mediaMetadataJSON, err := json.Marshal(map[string]string{})
-	if err != nil {
-		return nil, false, err
-	}
-
-	var appliedMessageID string
-	if visibleTo != nil {
-		err = r.db.QueryRow(ctx, `
-			INSERT INTO messages (
-				id, conversation_id, sender_id, content, message_type, media_metadata,
-				smart_card, gig_id, visible_to_user_id,
-				workflow_instance_id, smart_projection_key, smart_version,
-				created_at, updated_at
-			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-			ON CONFLICT (conversation_id, smart_projection_key, visible_to_user_id)
-			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NOT NULL
-			DO UPDATE SET
-				smart_card = EXCLUDED.smart_card,
-				smart_version = EXCLUDED.smart_version,
-				workflow_instance_id = EXCLUDED.workflow_instance_id,
-				gig_id = EXCLUDED.gig_id,
-				sender_id = EXCLUDED.sender_id,
-				updated_at = EXCLUDED.updated_at
-			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
-			   OR messages.smart_card IS DISTINCT FROM EXCLUDED.smart_card
-			   OR messages.sender_id IS DISTINCT FROM EXCLUDED.sender_id
-			   OR messages.gig_id IS DISTINCT FROM EXCLUDED.gig_id
-			   OR messages.workflow_instance_id IS DISTINCT FROM EXCLUDED.workflow_instance_id
-			RETURNING id
-		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
-			payload, gigID, visibleTo,
-			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt).Scan(&appliedMessageID)
-	} else {
-		err = r.db.QueryRow(ctx, `
-			INSERT INTO messages (
-				id, conversation_id, sender_id, content, message_type, media_metadata,
-				smart_card, gig_id,
-				workflow_instance_id, smart_projection_key, smart_version,
-				created_at, updated_at
-			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12)
-			ON CONFLICT (conversation_id, smart_projection_key)
-			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL
-			DO UPDATE SET
-				smart_card = EXCLUDED.smart_card,
-				smart_version = EXCLUDED.smart_version,
-				workflow_instance_id = EXCLUDED.workflow_instance_id,
-				gig_id = EXCLUDED.gig_id,
-				sender_id = EXCLUDED.sender_id,
-				updated_at = EXCLUDED.updated_at
-			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
-			   OR messages.smart_card IS DISTINCT FROM EXCLUDED.smart_card
-			   OR messages.sender_id IS DISTINCT FROM EXCLUDED.sender_id
-			   OR messages.gig_id IS DISTINCT FROM EXCLUDED.gig_id
-			   OR messages.workflow_instance_id IS DISTINCT FROM EXCLUDED.workflow_instance_id
-			RETURNING id
-		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
-			payload, gigID,
-			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), createdAt, updatedAt).Scan(&appliedMessageID)
-	}
-	applied := true
-	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, err
-		}
-		applied = false
-	}
-	stored, loadErr := r.GetMessageByProjectionKey(ctx, msg.ConversationId, msg.GetSmartProjectionKey(), msg.GetVisibleToUserId())
-	if loadErr != nil {
-		return nil, false, loadErr
-	}
-	if stored == nil {
-		return nil, false, pgx.ErrNoRows
-	}
-	return stored, applied, nil
-}
-
-func (r *ChatRepository) GetMessageByProjectionKey(ctx context.Context, conversationID, projectionKey, visibleToUserID string) (*chatv1.Message, error) {
-	query := `
-		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.content_share_id,
-		       m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
-		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
-		       m.created_at, m.updated_at,
-		       COALESCE(array_agg(DISTINCT mr.user_id) FILTER (WHERE mr.user_id IS NOT NULL), ARRAY[]::text[]) as read_by
-		FROM messages m
-		LEFT JOIN message_reads mr ON m.id = mr.message_id
-		WHERE m.conversation_id = $1::uuid
-		  AND m.smart_projection_key = $2
-	`
-	args := []interface{}{conversationID, projectionKey}
-	if strings.TrimSpace(visibleToUserID) == "" {
-		query += ` AND m.visible_to_user_id IS NULL`
-	} else {
-		query += ` AND m.visible_to_user_id = $3::uuid`
-		args = append(args, visibleToUserID)
-	}
-	query += `
-		GROUP BY m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		         m.media_url, m.media_thumbnail_url, m.content_share_id, m.media_metadata,
-		         m.smart_card, m.gig_id, m.visible_to_user_id,
-		         m.workflow_instance_id, m.smart_projection_key, m.smart_version,
-		         m.created_at, m.updated_at
-		ORDER BY m.updated_at DESC
-		LIMIT 1
-	`
-
-	row := r.db.QueryRow(ctx, query, args...)
-	var msg chatv1.Message
-	var readBy []string
-	var messageTypeStr string
-	var createdAt, updatedAt time.Time
-	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
-	var mediaMetadataRaw []byte
-	var smartCardRaw []byte
-	var gigID sql.NullString
-	var visibleTo, workflowInstanceID, smartProjectionKey sql.NullString
-	var smartVersion sql.NullInt64
-	var content sql.NullString
-
-	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
-		&content, &messageTypeStr, &mediaURL,
-		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
-		&smartCardRaw, &gigID, &visibleTo,
-		&workflowInstanceID, &smartProjectionKey, &smartVersion,
-		&createdAt, &updatedAt, &readBy); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if content.Valid {
-		msg.Content = content.String
-	}
-	if mediaURL.Valid {
-		msg.MediaUrl = mediaURL.String
-	}
-	if mediaThumbnailURL.Valid {
-		msg.MediaThumbnailUrl = mediaThumbnailURL.String
-	}
-	if contentShareID.Valid {
-		msg.ContentShareId = contentShareID.String
-	}
-	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
-	if gigID.Valid {
-		msg.GigId = gigID.String
-	}
-	if visibleTo.Valid && strings.TrimSpace(visibleTo.String) != "" {
-		v := strings.TrimSpace(visibleTo.String)
-		msg.VisibleToUserId = &v
-	}
-	if workflowInstanceID.Valid {
-		msg.WorkflowInstanceId = workflowInstanceID.String
-	}
-	if smartProjectionKey.Valid {
-		msg.SmartProjectionKey = smartProjectionKey.String
-	}
-	if smartVersion.Valid {
-		msg.SmartVersion = smartVersion.Int64
-	}
-	msg.MessageType = messageTypeFromString(messageTypeStr)
-	msg.CreatedAt = createdAt.UnixMilli()
-	msg.UpdatedAt = updatedAt.UnixMilli()
-	msg.ReadBy = readBy
-	hydrateSmartCard(&msg, string(smartCardRaw))
-	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
-		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: userInfo.Username}
-	} else {
-		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
-	}
 	return &msg, nil
 }
 
@@ -1435,6 +1194,19 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 			return 0, err
 		}
 		count = int(result.RowsAffected())
+		if _, err := r.db.Exec(ctx, `
+			INSERT INTO message_deliveries (message_id, user_id)
+			SELECT m.id, $2
+			FROM messages m
+			LEFT JOIN message_deliveries md ON md.message_id = m.id AND md.user_id = $2
+			WHERE m.conversation_id = $1::uuid
+			  AND m.is_deleted = false
+			  AND m.sender_id != $2
+			  AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $2)
+			  AND md.message_id IS NULL
+		`, convID, userID); err != nil {
+			return 0, err
+		}
 	} else {
 		// Mark unread inbound messages up to (and including) the target message's created_at.
 		// This enables efficient scroll/viewport-based read marking without per-message RPCs.
@@ -1461,6 +1233,27 @@ func (r *ChatRepository) MarkAsRead(ctx context.Context, convID, msgID, userID s
 			return 0, err
 		}
 		count = int(result.RowsAffected())
+		if _, err := r.db.Exec(ctx, `
+			WITH target AS (
+				SELECT created_at
+				FROM messages
+				WHERE id = $2::uuid AND conversation_id = $1::uuid
+				LIMIT 1
+			)
+			INSERT INTO message_deliveries (message_id, user_id)
+			SELECT m.id, $3
+			FROM messages m
+			JOIN target t ON true
+			LEFT JOIN message_deliveries md ON md.message_id = m.id AND md.user_id = $3
+			WHERE m.conversation_id = $1::uuid
+			  AND m.is_deleted = false
+			  AND m.sender_id != $3
+			  AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $3)
+			  AND m.created_at <= t.created_at
+			  AND md.message_id IS NULL
+		`, convID, msgID, userID); err != nil {
+			return 0, err
+		}
 	}
 
 	// Update participant last_read_at

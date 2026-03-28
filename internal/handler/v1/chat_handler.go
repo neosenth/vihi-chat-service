@@ -81,6 +81,40 @@ func (h *ChatHandler) ensureConversationAllowed(ctx context.Context, userID stri
 	return nil
 }
 
+func (h *ChatHandler) filterAllowedRecipients(ctx context.Context, actorID string, recipientIDs []string) []string {
+	if len(recipientIDs) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(recipientIDs))
+	seen := make(map[string]struct{}, len(recipientIDs))
+	for _, recipientID := range recipientIDs {
+		recipientID = strings.TrimSpace(recipientID)
+		if recipientID == "" {
+			continue
+		}
+		if _, ok := seen[recipientID]; ok {
+			continue
+		}
+		seen[recipientID] = struct{}{}
+		unique = append(unique, recipientID)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	blockedMap, err := h.repo.GetBlockedParticipantMap(ctx, actorID, unique)
+	if err != nil {
+		log.Warn().Err(err).Str("actor_id", actorID).Msg("failed to resolve block map for realtime delivery; suppressing recipient fanout")
+		return nil
+	}
+	allowed := make([]string, 0, len(unique))
+	for _, recipientID := range unique {
+		if recipientID == actorID || !blockedMap[recipientID] {
+			allowed = append(allowed, recipientID)
+		}
+	}
+	return allowed
+}
+
 func allowedMediaHost(rawDomain string) string {
 	trimmed := strings.TrimSpace(rawDomain)
 	if trimmed == "" {
@@ -239,6 +273,34 @@ func (h *ChatHandler) GetConversation(ctx context.Context, req *connect.Request[
 
 	return connect.NewResponse(&chatv1.GetConversationResponse{
 		Conversation: conv,
+	}), nil
+}
+
+func (h *ChatHandler) GetConversationWorkflowProjections(
+	ctx context.Context,
+	req *connect.Request[chatv1.GetConversationWorkflowProjectionsRequest],
+) (*connect.Response[chatv1.GetConversationWorkflowProjectionsResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	convID := strings.TrimSpace(req.Msg.GetConversationId())
+	if convID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
+	}
+	ok, err := h.repo.IsParticipant(ctx, convID, userID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("check participant: %w", err))
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+	projections, err := h.repo.GetConversationWorkflowProjections(ctx, convID, userID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get workflow projections: %w", err))
+	}
+	return connect.NewResponse(&chatv1.GetConversationWorkflowProjectionsResponse{
+		Projections: projections,
 	}), nil
 }
 
@@ -738,8 +800,12 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		v := visibleTo
 		msg.VisibleToUserId = &v
 	}
-	stored, applied, err := h.repo.UpsertSmartCardMessage(ctx, msg)
+	stored, applied, err := h.repo.UpsertSmartCardMessage(ctx, msg, eventID)
 	if err != nil {
+		if errors.Is(err, repository.ErrWorkflowProjectionConflict) {
+			log.Warn().Err(err).Str("conversation_id", convID).Str("projection_key", msg.GetSmartProjectionKey()).Int64("version", msg.GetSmartVersion()).Msg("rejecting divergent smart-card update")
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if stored == nil {
@@ -756,6 +822,7 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 		}
 		recipientIDs = append(recipientIDs, participantID)
 	}
+	recipientIDs = h.filterAllowedRecipients(ctx, userID, recipientIDs)
 	if len(recipientIDs) > 0 {
 		event := &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_MessageUpdated{
@@ -812,6 +879,172 @@ func (h *ChatHandler) UpsertSmartCard(ctx context.Context, req *connect.Request[
 	}
 
 	return connect.NewResponse(&chatv1.UpsertSmartCardResponse{Message: stored}), nil
+}
+
+func (h *ChatHandler) UpsertWorkflowProjection(
+	ctx context.Context,
+	req *connect.Request[chatv1.UpsertWorkflowProjectionRequest],
+) (*connect.Response[chatv1.UpsertWorkflowProjectionResponse], error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projection := req.Msg.GetProjection()
+	if projection == nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("projection is required"))
+	}
+	convID := strings.TrimSpace(projection.GetConversationId())
+	if convID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("projection.conversation_id is required"))
+	}
+	ok, err := h.repo.IsParticipant(ctx, convID, userID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("check participant: %w", err))
+	}
+	if !ok {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
+	}
+	participants, err := h.repo.GetConversationParticipants(ctx, convID)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", err))
+	}
+	viewerID := strings.TrimSpace(projection.GetViewerId())
+	if viewerID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("projection.viewer_id is required"))
+	}
+	validViewer := false
+	for _, participantID := range participants {
+		if participantID == viewerID {
+			validViewer = true
+			break
+		}
+	}
+	if !validViewer {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("projection.viewer_id must be a conversation participant"))
+	}
+	targetRecipientID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
+	if targetRecipientID != "" && targetRecipientID != viewerID {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must match projection.viewer_id"))
+	}
+	sourceEventID := strings.TrimSpace(req.Msg.GetEventId())
+	if sourceEventID == "" {
+		sourceEventID = strings.TrimSpace(projection.GetSourceEventId())
+	}
+	if sourceEventID == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("source event id is required"))
+	}
+	if projection.SourceEventId == "" {
+		projection.SourceEventId = sourceEventID
+	}
+
+	storedProjection, projectionApplied, err := h.repo.UpsertConversationWorkflowProjection(ctx, projection)
+	if err != nil {
+		if errors.Is(err, repository.ErrWorkflowProjectionConflict) {
+			log.Warn().Err(err).Str("conversation_id", convID).Str("workflow_instance_id", projection.GetWorkflowInstanceId()).Str("viewer_id", viewerID).Int64("version", projection.GetWorkflowVersion()).Msg("rejecting divergent workflow projection update")
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+
+	now := time.Now().UnixMilli()
+	activeMessage := &chatv1.Message{
+		Id:                 uuid.New().String(),
+		ConversationId:     convID,
+		SenderId:           userID,
+		MessageType:        chatv1.MessageType_MESSAGE_TYPE_SMART,
+		GigId:              strings.TrimSpace(projection.GetGigId()),
+		WorkflowInstanceId: strings.TrimSpace(projection.GetWorkflowInstanceId()),
+		SmartProjectionKey: strings.TrimSpace(projection.GetActiveCard().GetProjectionKey()),
+		SmartVersion:       projection.GetWorkflowVersion(),
+		SmartCard:          projection.GetActiveCard(),
+		CreatedAt:          now,
+		UpdatedAt:          now,
+		VisibleToUserId:    &viewerID,
+	}
+	storedActiveMessage, activeApplied, err := h.repo.UpsertSmartCardMessage(ctx, activeMessage, sourceEventID)
+	if err != nil {
+		if errors.Is(err, repository.ErrWorkflowProjectionConflict) {
+			log.Warn().Err(err).Str("conversation_id", convID).Str("projection_key", activeMessage.GetSmartProjectionKey()).Int64("version", activeMessage.GetSmartVersion()).Msg("rejecting divergent active smart-message update")
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+
+	var storedMilestoneMessage *chatv1.Message
+	var milestoneApplied bool
+	if milestone := req.Msg.GetMilestone(); milestone != nil && milestone.GetSmartCard() != nil {
+		milestoneMsg := &chatv1.Message{
+			Id:                 uuid.New().String(),
+			ConversationId:     convID,
+			SenderId:           userID,
+			MessageType:        chatv1.MessageType_MESSAGE_TYPE_SMART,
+			GigId:              strings.TrimSpace(projection.GetGigId()),
+			WorkflowInstanceId: strings.TrimSpace(projection.GetWorkflowInstanceId()),
+			SmartProjectionKey: strings.TrimSpace(milestone.GetSmartCard().GetProjectionKey()),
+			SmartVersion:       milestone.GetSmartCard().GetVersion(),
+			SmartCard:          milestone.GetSmartCard(),
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		mVisibleTo := strings.TrimSpace(milestone.GetVisibleToUserId())
+		if mVisibleTo != "" {
+			milestoneMsg.VisibleToUserId = &mVisibleTo
+		}
+		storedMilestoneMessage, milestoneApplied, err = h.repo.UpsertSmartCardMessage(ctx, milestoneMsg, sourceEventID)
+		if err != nil {
+			if errors.Is(err, repository.ErrWorkflowProjectionConflict) {
+				log.Warn().Err(err).Str("conversation_id", convID).Str("projection_key", milestoneMsg.GetSmartProjectionKey()).Int64("version", milestoneMsg.GetSmartVersion()).Msg("rejecting divergent milestone smart-message update")
+				return nil, connect.NewError(connect.CodeAborted, err)
+			}
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+	}
+
+	if projectionApplied {
+		recipients := h.filterAllowedRecipients(ctx, userID, []string{viewerID})
+		if len(recipients) > 0 {
+			h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_WorkflowProjectionUpdated{
+					WorkflowProjectionUpdated: &chatv1.WorkflowProjectionUpdated{
+						Projection: storedProjection,
+					},
+				},
+			})
+		}
+	}
+	if activeApplied && storedActiveMessage != nil {
+		recipients := h.filterAllowedRecipients(ctx, userID, []string{viewerID})
+		if len(recipients) > 0 {
+			h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_MessageUpdated{
+					MessageUpdated: &chatv1.MessageUpdated{Message: storedActiveMessage},
+				},
+			})
+		}
+	}
+	if milestoneApplied && storedMilestoneMessage != nil {
+		recipients := participants
+		if visibleTo := strings.TrimSpace(storedMilestoneMessage.GetVisibleToUserId()); visibleTo != "" {
+			recipients = []string{visibleTo}
+		}
+		recipients = h.filterAllowedRecipients(ctx, userID, recipients)
+		if len(recipients) > 0 {
+			h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
+				Event: &chatv1.ChatEvent_MessageSent{
+					MessageSent: &chatv1.MessageSent{Message: storedMilestoneMessage},
+				},
+			})
+		}
+	}
+
+	return connect.NewResponse(&chatv1.UpsertWorkflowProjectionResponse{
+		Projection:              storedProjection,
+		ActiveMessage:           storedActiveMessage,
+		MilestoneMessage:        storedMilestoneMessage,
+		ProjectionApplied:       projectionApplied,
+		ActiveMessageApplied:    activeApplied,
+		MilestoneMessageApplied: milestoneApplied,
+	}), nil
 }
 
 func (h *ChatHandler) ListConversationSharedContents(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedContentsRequest]) (*connect.Response[chatv1.ListConversationSharedContentsResponse], error) {
@@ -902,7 +1135,10 @@ func (h *ChatHandler) MarkAsRead(ctx context.Context, req *connect.Request[chatv
 					recipientIDs = append(recipientIDs, participantID)
 				}
 			}
-			h.bridge.PublishToUsers(ctx, recipientIDs, event)
+			recipientIDs = h.filterAllowedRecipients(ctx, userID, recipientIDs)
+			if len(recipientIDs) > 0 {
+				h.bridge.PublishToUsers(ctx, recipientIDs, event)
+			}
 		}
 	}
 
@@ -979,6 +1215,10 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 	// Broadcast user came online to contacts only when this is the first active session.
 	if !wasOnline {
 		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
+			contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
+			if len(contactIDs) == 0 {
+				goto sendPresenceSnapshot
+			}
 			h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
 				Event: &chatv1.ChatEvent_Presence{
 					Presence: &chatv1.UserPresence{
@@ -991,6 +1231,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		}
 	}
 
+sendPresenceSnapshot:
 	// Register client with hub and start the outbound send loop.
 	// We MUST ensure this goroutine exits before we return from the handler,
 	// otherwise connect-go/http2 can panic ("Write called after Handler finished").
@@ -1046,6 +1287,10 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		// Broadcast offline only when all sessions across all replicas are gone.
 		if stillOnline, err := h.service.GetUserOnlineStatus(detachedCtx, userID); err == nil && !stillOnline {
 			if contactIDs, err := h.repo.GetConversationContactIDs(detachedCtx, userID); err == nil && len(contactIDs) > 0 {
+				contactIDs = h.filterAllowedRecipients(detachedCtx, userID, contactIDs)
+				if len(contactIDs) == 0 {
+					return
+				}
 				h.bridge.PublishToUsers(detachedCtx, contactIDs, &chatv1.ChatEvent{
 					Event: &chatv1.ChatEvent_Presence{
 						Presence: &chatv1.UserPresence{
@@ -1061,6 +1306,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 
 	// Send a presence snapshot to the newly connected user using Redis-backed global presence.
 	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil {
+		contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
 		for _, uid := range contactIDs {
 			if uid == "" || uid == userID {
 				continue
@@ -1112,15 +1358,18 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 					recipientIDs = append(recipientIDs, participantID)
 				}
 			}
-			h.bridge.PublishToUsers(ctx, recipientIDs, &chatv1.ChatEvent{
-				Event: &chatv1.ChatEvent_Typing{
-					Typing: &chatv1.TypingIndicator{
-						ConversationId: conversationID,
-						UserId:         userID,
-						IsTyping:       e.Typing.GetIsTyping(),
+			recipientIDs = h.filterAllowedRecipients(ctx, userID, recipientIDs)
+			if len(recipientIDs) > 0 {
+				h.bridge.PublishToUsers(ctx, recipientIDs, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_Typing{
+						Typing: &chatv1.TypingIndicator{
+							ConversationId: conversationID,
+							UserId:         userID,
+							IsTyping:       e.Typing.GetIsTyping(),
+						},
 					},
-				},
-			})
+				})
+			}
 		case *chatv1.ChatEvent_Ping:
 			pong := &chatv1.ChatEvent{
 				Event: &chatv1.ChatEvent_Pong{
@@ -1138,6 +1387,35 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 			_ = e
 		case *chatv1.ChatEvent_MessageRead:
 			// Ignore client-sent read receipts. MarkAsRead is the authoritative, authenticated path.
+			_ = e
+		case *chatv1.ChatEvent_MessageDeliveredAck:
+			conversationID := strings.TrimSpace(e.MessageDeliveredAck.GetConversationId())
+			messageID := strings.TrimSpace(e.MessageDeliveredAck.GetMessageId())
+			if conversationID == "" || messageID == "" {
+				continue
+			}
+			ok, err := h.repo.IsParticipant(ctx, conversationID, userID)
+			if err != nil || !ok {
+				continue
+			}
+			deliveredEvent, inserted, err := h.repo.MarkMessageDelivered(ctx, conversationID, messageID, userID)
+			if err != nil || !inserted || deliveredEvent == nil {
+				continue
+			}
+			senderID, err := h.repo.GetMessageSenderID(ctx, conversationID, messageID)
+			if err != nil || senderID == "" || senderID == userID {
+				continue
+			}
+			recipients := h.filterAllowedRecipients(ctx, userID, []string{senderID})
+			if len(recipients) > 0 {
+				h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_MessageDelivered{
+						MessageDelivered: deliveredEvent,
+					},
+				})
+			}
+		case *chatv1.ChatEvent_WorkflowProjectionUpdated:
+			// Server-originated only; client does not push workflow projection frames.
 			_ = e
 		default:
 			// Other events

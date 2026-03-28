@@ -37,6 +37,8 @@ type ChatHandler struct {
 	chatPublisher *natspkg.Publisher
 }
 
+const messageStreamKeepaliveInterval = 25 * time.Second
+
 func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *natspkg.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
 	return &ChatHandler{
 		repo:          repo,
@@ -118,6 +120,23 @@ func marshalWorkflowCardJSON(card *gigv1.WorkflowCard) string {
 		return ""
 	}
 	return string(payload)
+}
+
+func queueClientEvent(client *streaming.Client, event *chatv1.ChatEvent) bool {
+	if client == nil || event == nil {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			// The stream has already been torn down and the channel was closed.
+		}
+	}()
+	select {
+	case client.Send <- event:
+		return true
+	default:
+		return false
+	}
 }
 
 func validateGeoURL(raw string) bool {
@@ -993,6 +1012,27 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 			}
 		}
 	}()
+	go func() {
+		ticker := time.NewTicker(messageStreamKeepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-presenceStop:
+				return
+			case <-ticker.C:
+				ok := queueClientEvent(client, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_Pong{
+						Pong: &chatv1.Pong{
+							ServerTimeMs: time.Now().UnixMilli(),
+						},
+					},
+				})
+				if !ok {
+					log.Debug().Str("user_id", userID).Msg("dropping stream keepalive: client send buffer full or closed")
+				}
+			}
+		}
+	}()
 	defer func() {
 		// First, stop outbound writes and wait for sender goroutine to finish.
 		unregister()
@@ -1090,9 +1130,7 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 					},
 				},
 			}
-			select {
-			case client.Send <- pong:
-			default:
+			if !queueClientEvent(client, pong) {
 				log.Warn().Str("user_id", userID).Msg("dropping pong: client send buffer full")
 			}
 		case *chatv1.ChatEvent_Pong:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -58,6 +59,50 @@ func userIDFromContext(ctx context.Context) (string, error) {
 		return "", connect.NewError(connect.CodeUnauthenticated, errors.New("authentication required"))
 	}
 	return userID, nil
+}
+
+func messageStreamCloseReason(streamErr, ctxErr error) string {
+	switch {
+	case streamErr == nil:
+		if errors.Is(ctxErr, context.Canceled) {
+			return "context_canceled"
+		}
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return "context_deadline_exceeded"
+		}
+		return "completed"
+	case errors.Is(streamErr, io.EOF):
+		return "eof"
+	case errors.Is(streamErr, context.Canceled), errors.Is(ctxErr, context.Canceled):
+		return "context_canceled"
+	case errors.Is(streamErr, context.DeadlineExceeded), errors.Is(ctxErr, context.DeadlineExceeded):
+		return "context_deadline_exceeded"
+	}
+
+	switch connect.CodeOf(streamErr) {
+	case connect.CodeCanceled:
+		return "connect_canceled"
+	case connect.CodeDeadlineExceeded:
+		return "connect_deadline_exceeded"
+	case connect.CodeUnavailable:
+		return "connect_unavailable"
+	case connect.CodeUnauthenticated:
+		return "connect_unauthenticated"
+	case connect.CodeUnknown:
+		lowerErr := strings.ToLower(streamErr.Error())
+		switch {
+		case strings.Contains(lowerErr, "stream closed"):
+			return "stream_closed"
+		case strings.Contains(lowerErr, "client disconnected"):
+			return "client_disconnected"
+		case strings.Contains(lowerErr, "broken pipe"):
+			return "broken_pipe"
+		case strings.Contains(lowerErr, "connection reset by peer"):
+			return "connection_reset_by_peer"
+		}
+	}
+
+	return "error"
 }
 
 func conversationBlockedError() error {
@@ -1191,6 +1236,15 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 		return err
 	}
 	clientID := uuid.New().String()
+	streamSessionID := middleware.GetStreamSessionIDFromContext(ctx)
+	start := time.Now()
+	var streamErr error
+
+	log.Info().
+		Str("user_id", userID).
+		Str("client_id", clientID).
+		Str("stream_session", streamSessionID).
+		Msg("MessageStream opened")
 
 	wasOnline, _ := h.service.GetUserOnlineStatus(ctx, userID)
 	// Heartbeat this stream session in Redis (works across multiple devices/replicas).
@@ -1247,6 +1301,12 @@ sendPresenceSnapshot:
 		defer close(done)
 		for event := range client.Send {
 			if err := stream.Send(event); err != nil {
+				log.Warn().
+					Err(err).
+					Str("user_id", userID).
+					Str("client_id", clientID).
+					Str("stream_session", streamSessionID).
+					Msg("MessageStream send loop exiting")
 				// Stream is closing; ensure client is removed to stop further sends.
 				unregister()
 				return
@@ -1289,6 +1349,13 @@ sendPresenceSnapshot:
 			if contactIDs, err := h.repo.GetConversationContactIDs(detachedCtx, userID); err == nil && len(contactIDs) > 0 {
 				contactIDs = h.filterAllowedRecipients(detachedCtx, userID, contactIDs)
 				if len(contactIDs) == 0 {
+					log.Info().
+						Str("user_id", userID).
+						Str("client_id", clientID).
+						Str("stream_session", streamSessionID).
+						Dur("duration", time.Since(start).Round(time.Millisecond)).
+						Str("reason", messageStreamCloseReason(streamErr, ctx.Err())).
+						Msg("MessageStream closed")
 					return
 				}
 				h.bridge.PublishToUsers(detachedCtx, contactIDs, &chatv1.ChatEvent{
@@ -1302,6 +1369,14 @@ sendPresenceSnapshot:
 				})
 			}
 		}
+
+		log.Info().
+			Str("user_id", userID).
+			Str("client_id", clientID).
+			Str("stream_session", streamSessionID).
+			Dur("duration", time.Since(start).Round(time.Millisecond)).
+			Str("reason", messageStreamCloseReason(streamErr, ctx.Err())).
+			Msg("MessageStream closed")
 	}()
 
 	// Send a presence snapshot to the newly connected user using Redis-backed global presence.
@@ -1331,6 +1406,14 @@ sendPresenceSnapshot:
 	for {
 		event, err := stream.Receive()
 		if err != nil {
+			streamErr = err
+			log.Info().
+				Err(err).
+				Str("user_id", userID).
+				Str("client_id", clientID).
+				Str("stream_session", streamSessionID).
+				Str("reason", messageStreamCloseReason(err, ctx.Err())).
+				Msg("MessageStream receive loop exiting")
 			return err
 		}
 

@@ -13,10 +13,14 @@ import (
 // UserIDContextKey is the context key for user ID
 type UserIDContextKey struct{}
 
+// StreamSessionIDContextKey stores the gateway-assigned stream session id.
+type StreamSessionIDContextKey struct{}
+
 // Headers set by the gateway after JWT validation (see docs/GATEWAY_INTEGRATION_GUIDE.md)
 const (
 	HeaderUserID        = "X-User-ID"
 	HeaderAuthenticated = "X-Authenticated"
+	HeaderStreamSession = "X-Stream-Session-ID"
 )
 
 // Headers for service-to-service communication
@@ -90,6 +94,9 @@ func (i *AuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 			return connect.NewError(connect.CodeUnauthenticated, errAuthRequired)
 		}
 		ctx = context.WithValue(ctx, UserIDContextKey{}, userID)
+		if streamSessionID := conn.RequestHeader().Get(HeaderStreamSession); streamSessionID != "" {
+			ctx = context.WithValue(ctx, StreamSessionIDContextKey{}, streamSessionID)
+		}
 		return next(ctx, conn)
 	}
 }
@@ -99,6 +106,14 @@ func (i *AuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 func GetUserIDFromContext(ctx context.Context) string {
 	if userID, ok := ctx.Value(UserIDContextKey{}).(string); ok {
 		return userID
+	}
+	return ""
+}
+
+// GetStreamSessionIDFromContext extracts the stream session id from the context.
+func GetStreamSessionIDFromContext(ctx context.Context) string {
+	if streamSessionID, ok := ctx.Value(StreamSessionIDContextKey{}).(string); ok {
+		return streamSessionID
 	}
 	return ""
 }

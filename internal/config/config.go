@@ -165,6 +165,19 @@ func Load() (*Config, error) {
 		cfg.Redis.HubChannel = cfg.Redis.KeyPrefix + ":hub:events"
 	}
 
+	// Chat service exposes a long-lived bidi MessageStream endpoint, so body
+	// read/write timeouts must stay disabled. A finite timeout here causes the
+	// HTTP server to terminate active chat streams mid-session.
+	if cfg.Server.ReadTimeout != 0 || cfg.Server.WriteTimeout != 0 {
+		log.Printf(
+			"Overriding SERVER_READ_TIMEOUT=%s and SERVER_WRITE_TIMEOUT=%s to 0 for streaming safety",
+			cfg.Server.ReadTimeout,
+			cfg.Server.WriteTimeout,
+		)
+		cfg.Server.ReadTimeout = 0
+		cfg.Server.WriteTimeout = 0
+	}
+
 	// Validate required configuration
 	if err := cfg.validate(); err != nil {
 		return nil, err

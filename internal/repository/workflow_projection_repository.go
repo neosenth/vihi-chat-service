@@ -17,6 +17,11 @@ import (
 
 var ErrWorkflowViewConflict = errors.New("workflow view conflict")
 
+type workflowQueryer interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
 type storedWorkflowView struct {
 	view           *chatv1.ConversationWorkflowView
 	ribbonJSON     string
@@ -116,7 +121,21 @@ func (r *ChatRepository) getStoredWorkflowView(
 	ctx context.Context,
 	conversationID, workflowInstanceID, viewerID string,
 ) (*storedWorkflowView, error) {
-	row := r.db.QueryRow(ctx, `
+	return r.getStoredWorkflowViewWithQuerier(
+		ctx,
+		r.db,
+		conversationID,
+		workflowInstanceID,
+		viewerID,
+	)
+}
+
+func (r *ChatRepository) getStoredWorkflowViewWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
+	conversationID, workflowInstanceID, viewerID string,
+) (*storedWorkflowView, error) {
+	row := q.QueryRow(ctx, `
 		SELECT conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
 		       workflow_version, source_event_id, ribbon_item, detail_card, updated_at
 		FROM conversation_workflow_views
@@ -212,6 +231,22 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 	ctx context.Context,
 	view *chatv1.ConversationWorkflowView,
 ) (*chatv1.ConversationWorkflowView, bool, error) {
+	return r.upsertConversationWorkflowViewWithQuerier(ctx, r.db, view)
+}
+
+func (r *ChatRepository) UpsertConversationWorkflowViewTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	view *chatv1.ConversationWorkflowView,
+) (*chatv1.ConversationWorkflowView, bool, error) {
+	return r.upsertConversationWorkflowViewWithQuerier(ctx, tx, view)
+}
+
+func (r *ChatRepository) upsertConversationWorkflowViewWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
+	view *chatv1.ConversationWorkflowView,
+) (*chatv1.ConversationWorkflowView, bool, error) {
 	if view == nil {
 		return nil, false, errors.New("view is required")
 	}
@@ -241,7 +276,13 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 		return nil, false, errors.New("ribbon_item and detail_card are required")
 	}
 
-	existing, err := r.getStoredWorkflowView(ctx, conversationID, workflowInstanceID, viewerID)
+	existing, err := r.getStoredWorkflowViewWithQuerier(
+		ctx,
+		q,
+		conversationID,
+		workflowInstanceID,
+		viewerID,
+	)
 	if err != nil {
 		return nil, false, err
 	}
@@ -272,7 +313,7 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 	}
 
 	now := time.Now().UTC()
-	row := r.db.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		INSERT INTO conversation_workflow_views (
 			conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
 			workflow_version, source_event_id, ribbon_item, detail_card, created_at, updated_at
@@ -313,7 +354,13 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 		&updatedAt,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			existing, loadErr := r.getStoredWorkflowView(ctx, conversationID, workflowInstanceID, viewerID)
+			existing, loadErr := r.getStoredWorkflowViewWithQuerier(
+				ctx,
+				q,
+				conversationID,
+				workflowInstanceID,
+				viewerID,
+			)
 			if loadErr != nil {
 				return nil, false, loadErr
 			}
@@ -451,6 +498,20 @@ func (r *ChatRepository) loadStoredWorkflowAnchorMessage(
 	ctx context.Context,
 	conversationID, anchorKey, visibleToUserID string,
 ) (*storedWorkflowMessageRecord, error) {
+	return r.loadStoredWorkflowAnchorMessageWithQuerier(
+		ctx,
+		r.db,
+		conversationID,
+		anchorKey,
+		visibleToUserID,
+	)
+}
+
+func (r *ChatRepository) loadStoredWorkflowAnchorMessageWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
+	conversationID, anchorKey, visibleToUserID string,
+) (*storedWorkflowMessageRecord, error) {
 	query := `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
 		       m.media_url, m.media_thumbnail_url, m.content_share_id,
@@ -468,18 +529,32 @@ func (r *ChatRepository) loadStoredWorkflowAnchorMessage(
 	if strings.TrimSpace(visibleToUserID) == "" {
 		query += ` AND m.visible_to_user_id IS NULL`
 	} else {
-		query += ` AND m.visible_to_user_id = $3::uuid`
+		query += ` AND m.visible_to_user_id = $3`
 		args = append(args, visibleToUserID)
 	}
 	query += `
 		ORDER BY m.created_at ASC, m.id ASC
 		LIMIT 1
 	`
-	return r.scanStoredWorkflowMessageRecord(ctx, r.db.QueryRow(ctx, query, args...))
+	return r.scanStoredWorkflowMessageRecord(ctx, q.QueryRow(ctx, query, args...))
 }
 
 func (r *ChatRepository) loadStoredWorkflowEventMessage(
 	ctx context.Context,
+	conversationID, workflowEventID, visibleToUserID string,
+) (*storedWorkflowMessageRecord, error) {
+	return r.loadStoredWorkflowEventMessageWithQuerier(
+		ctx,
+		r.db,
+		conversationID,
+		workflowEventID,
+		visibleToUserID,
+	)
+}
+
+func (r *ChatRepository) loadStoredWorkflowEventMessageWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
 	conversationID, workflowEventID, visibleToUserID string,
 ) (*storedWorkflowMessageRecord, error) {
 	query := `
@@ -499,18 +574,34 @@ func (r *ChatRepository) loadStoredWorkflowEventMessage(
 	if strings.TrimSpace(visibleToUserID) == "" {
 		query += ` AND m.visible_to_user_id IS NULL`
 	} else {
-		query += ` AND m.visible_to_user_id = $3::uuid`
+		query += ` AND m.visible_to_user_id = $3`
 		args = append(args, visibleToUserID)
 	}
 	query += `
 		ORDER BY m.created_at ASC, m.id ASC
 		LIMIT 1
 	`
-	return r.scanStoredWorkflowMessageRecord(ctx, r.db.QueryRow(ctx, query, args...))
+	return r.scanStoredWorkflowMessageRecord(ctx, q.QueryRow(ctx, query, args...))
 }
 
 func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
 	ctx context.Context,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
+	return r.ensureWorkflowLiveAnchorMessageWithQuerier(ctx, r.db, msg)
+}
+
+func (r *ChatRepository) EnsureWorkflowLiveAnchorMessageTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
+	return r.ensureWorkflowLiveAnchorMessageWithQuerier(ctx, tx, msg)
+}
+
+func (r *ChatRepository) ensureWorkflowLiveAnchorMessageWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
 	msg *chatv1.Message,
 ) (*chatv1.Message, bool, error) {
 	if msg == nil {
@@ -539,8 +630,9 @@ func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
 		updatedAt = createdAt
 	}
 
-	existing, err := r.loadStoredWorkflowAnchorMessage(
+	existing, err := r.loadStoredWorkflowAnchorMessageWithQuerier(
 		ctx,
+		q,
 		msg.GetConversationId(),
 		msg.GetWorkflowAnchorKey(),
 		msg.GetVisibleToUserId(),
@@ -563,7 +655,7 @@ func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
 	}
 
 	var appliedID string
-	err = r.db.QueryRow(ctx, `
+	err = q.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, conversation_id, sender_id, content, message_type, media_metadata,
 			gig_id, visible_to_user_id, workflow_instance_id, workflow_version,
@@ -584,8 +676,9 @@ func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
 		applied = false
 	}
 
-	stored, err := r.loadStoredWorkflowAnchorMessage(
+	stored, err := r.loadStoredWorkflowAnchorMessageWithQuerier(
 		ctx,
+		q,
 		msg.GetConversationId(),
 		msg.GetWorkflowAnchorKey(),
 		msg.GetVisibleToUserId(),
@@ -602,6 +695,22 @@ func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
 
 func (r *ChatRepository) InsertWorkflowEventMessage(
 	ctx context.Context,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
+	return r.insertWorkflowEventMessageWithQuerier(ctx, r.db, msg)
+}
+
+func (r *ChatRepository) InsertWorkflowEventMessageTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
+	return r.insertWorkflowEventMessageWithQuerier(ctx, tx, msg)
+}
+
+func (r *ChatRepository) insertWorkflowEventMessageWithQuerier(
+	ctx context.Context,
+	q workflowQueryer,
 	msg *chatv1.Message,
 ) (*chatv1.Message, bool, error) {
 	if msg == nil {
@@ -635,8 +744,9 @@ func (r *ChatRepository) InsertWorkflowEventMessage(
 		return nil, false, err
 	}
 
-	existing, err := r.loadStoredWorkflowEventMessage(
+	existing, err := r.loadStoredWorkflowEventMessageWithQuerier(
 		ctx,
+		q,
 		msg.GetConversationId(),
 		msg.GetWorkflowEventId(),
 		msg.GetVisibleToUserId(),
@@ -679,7 +789,7 @@ func (r *ChatRepository) InsertWorkflowEventMessage(
 
 	var appliedID string
 	if visibleTo != nil {
-		err = r.db.QueryRow(ctx, `
+		err = q.QueryRow(ctx, `
 			INSERT INTO messages (
 				id, conversation_id, sender_id, content, message_type, media_metadata,
 				workflow_card_snapshot, gig_id, visible_to_user_id, workflow_instance_id,
@@ -694,7 +804,7 @@ func (r *ChatRepository) InsertWorkflowEventMessage(
 			payload, gigID, visibleTo, msg.GetWorkflowInstanceId(), msg.GetWorkflowEventId(),
 			msg.GetWorkflowVersion(), msg.GetWorkflowEventType(), createdAt, updatedAt).Scan(&appliedID)
 	} else {
-		err = r.db.QueryRow(ctx, `
+		err = q.QueryRow(ctx, `
 			INSERT INTO messages (
 				id, conversation_id, sender_id, content, message_type, media_metadata,
 				workflow_card_snapshot, gig_id, workflow_instance_id,
@@ -717,8 +827,9 @@ func (r *ChatRepository) InsertWorkflowEventMessage(
 		applied = false
 	}
 
-	stored, err := r.loadStoredWorkflowEventMessage(
+	stored, err := r.loadStoredWorkflowEventMessageWithQuerier(
 		ctx,
+		q,
 		msg.GetConversationId(),
 		msg.GetWorkflowEventId(),
 		msg.GetVisibleToUserId(),

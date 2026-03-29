@@ -64,6 +64,10 @@ func New(cfg *config.Config, userClient *client.UserClient) *ChatRepository {
 	}
 }
 
+func (r *ChatRepository) BeginTx(ctx context.Context) (pgx.Tx, error) {
+	return r.db.Begin(ctx)
+}
+
 func (r *ChatRepository) IsUserGloballyOnline(ctx context.Context, userID string) (bool, error) {
 	if strings.TrimSpace(userID) == "" {
 		return false, nil

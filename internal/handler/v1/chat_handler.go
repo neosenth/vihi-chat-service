@@ -24,6 +24,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -691,6 +692,7 @@ func workflowAnchorKeyForView(view *chatv1.ConversationWorkflowView) string {
 
 func (h *ChatHandler) applyWorkflowViewForViewer(
 	ctx context.Context,
+	tx pgx.Tx,
 	actorID string,
 	view *chatv1.ConversationWorkflowView,
 	participants []string,
@@ -713,7 +715,7 @@ func (h *ChatHandler) applyWorkflowViewForViewer(
 		return nil, nil, false, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id must be a conversation participant"))
 	}
 
-	storedView, viewApplied, err := h.repo.UpsertConversationWorkflowView(ctx, view)
+	storedView, viewApplied, err := h.repo.UpsertConversationWorkflowViewTx(ctx, tx, view)
 	if err != nil {
 		if errors.Is(err, repository.ErrWorkflowViewConflict) {
 			return nil, nil, false, false, connect.NewError(connect.CodeAborted, err)
@@ -736,7 +738,7 @@ func (h *ChatHandler) applyWorkflowViewForViewer(
 		UpdatedAt:          now,
 		VisibleToUserId:    &viewerID,
 	}
-	storedAnchor, anchorApplied, err := h.repo.EnsureWorkflowLiveAnchorMessage(ctx, liveAnchor)
+	storedAnchor, anchorApplied, err := h.repo.EnsureWorkflowLiveAnchorMessageTx(ctx, tx, liveAnchor)
 	if err != nil {
 		return nil, nil, false, false, connect.NewError(connect.CodeInternal, err)
 	}
@@ -798,8 +800,13 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 	resp := &chatv1.ApplyWorkflowEventResponse{}
 	appliedViews := make([]*chatv1.ConversationWorkflowView, 0, 2)
 	appliedAnchors := make([]*chatv1.Message, 0, 2)
+	tx, err := h.repo.BeginTx(ctx)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("begin workflow apply tx: %w", err))
+	}
+	defer tx.Rollback(ctx)
 	if posterView != nil {
-		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, userID, posterView, participants)
+		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, tx, userID, posterView, participants)
 		if err != nil {
 			return nil, err
 		}
@@ -824,7 +831,7 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		}
 	}
 	if workerView != nil {
-		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, userID, workerView, participants)
+		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, tx, userID, workerView, participants)
 		if err != nil {
 			return nil, err
 		}
@@ -870,7 +877,7 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		if mVisibleTo != "" {
 			milestoneMsg.VisibleToUserId = &mVisibleTo
 		}
-		storedMilestone, milestoneApplied, err := h.repo.InsertWorkflowEventMessage(ctx, milestoneMsg)
+		storedMilestone, milestoneApplied, err := h.repo.InsertWorkflowEventMessageTx(ctx, tx, milestoneMsg)
 		if err != nil {
 			if errors.Is(err, repository.ErrWorkflowViewConflict) {
 				return nil, connect.NewError(connect.CodeAborted, err)
@@ -886,6 +893,9 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 				milestoneRecipients = participants
 			}
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("commit workflow apply tx: %w", err))
 	}
 
 	for _, view := range appliedViews {

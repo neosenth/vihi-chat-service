@@ -292,7 +292,7 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 		WHERE conversation_workflow_views.workflow_version < EXCLUDED.workflow_version
 		   OR (
 		     conversation_workflow_views.workflow_version = EXCLUDED.workflow_version
-		     AND conversation_workflow_views.source_event_id = EXCLUDED.source_event_id
+		     AND conversation_workflow_views.source_event_id::text = EXCLUDED.source_event_id::text
 		   )
 		RETURNING conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
 		          workflow_version, source_event_id, updated_at

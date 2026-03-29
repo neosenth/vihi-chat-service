@@ -85,10 +85,14 @@ func resolveMonotonicMutation(
 		return mutationNoop
 	case existingVersion < incomingVersion:
 		return mutationApply
-	case existingEventID == incomingEventID &&
-		existingPrimaryJSON == incomingPrimaryJSON &&
-		existingSecondaryJSON == incomingSecondaryJSON:
-		return mutationNoop
+	// A replay/repair of the same canonical workflow event should be able to
+	// normalize payload drift without being treated as a conflicting mutation.
+	case existingEventID == incomingEventID:
+		if existingPrimaryJSON == incomingPrimaryJSON &&
+			existingSecondaryJSON == incomingSecondaryJSON {
+			return mutationNoop
+		}
+		return mutationApply
 	default:
 		return mutationConflict
 	}
@@ -282,7 +286,14 @@ func (r *ChatRepository) UpsertConversationWorkflowView(
 			ribbon_item = EXCLUDED.ribbon_item,
 			detail_card = EXCLUDED.detail_card,
 			updated_at = EXCLUDED.updated_at
+		-- Same-version replacements are only allowed for the exact same
+		-- workflow event, which keeps replays/repairs idempotent without
+		-- letting a different event overwrite current state.
 		WHERE conversation_workflow_views.workflow_version < EXCLUDED.workflow_version
+		   OR (
+		     conversation_workflow_views.workflow_version = EXCLUDED.workflow_version
+		     AND conversation_workflow_views.source_event_id = EXCLUDED.source_event_id
+		   )
 		RETURNING conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
 		          workflow_version, source_event_id, updated_at
 	`, conversationID, workflowInstanceID, strings.TrimSpace(view.GetGigId()), strings.TrimSpace(view.GetQuoteId()), viewerID,

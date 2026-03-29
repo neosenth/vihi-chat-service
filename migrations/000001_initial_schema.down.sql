@@ -1,6 +1,8 @@
-DROP INDEX IF EXISTS uq_messages_smart_projection_visible;
-DROP INDEX IF EXISTS uq_messages_smart_projection_shared;
-DROP INDEX IF EXISTS idx_messages_smart_projection_key;
+DROP INDEX IF EXISTS uq_messages_workflow_anchor_visible;
+DROP INDEX IF EXISTS uq_messages_workflow_event_visible;
+DROP INDEX IF EXISTS uq_messages_workflow_event_shared;
+DROP INDEX IF EXISTS idx_messages_workflow_anchor_key;
+DROP INDEX IF EXISTS idx_messages_workflow_event_id;
 DROP INDEX IF EXISTS idx_messages_workflow_instance_id;
 DROP INDEX IF EXISTS idx_messages_visible_to_user_id;
 DROP INDEX IF EXISTS idx_messages_gig_id;

@@ -43,7 +43,7 @@ go run ./cmd/server
 
 ## Database & Migrations
 
-- **Extensions**: Requires `timescaledb` and `uuid-ossp`.
+- **Extensions**: Requires `pgcrypto`.
 - **Migration Strategy**:
   - **Local Dev**: Run migrations as superuser (extensions created automatically).
   - **Kubernetes**: Uses `db-init` container to install extensions + `migrate` container to run schema changes. App user does not need superuser privileges.
@@ -77,6 +77,6 @@ See [.env.example](.env.example). Key variables:
 ## Dependencies
 
 - Go 1.25+
-- PostgreSQL 14+ (TimescaleDB extension required)
+- PostgreSQL 14+
 - Redis 7+
 - S3-compatible storage

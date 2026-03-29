@@ -11,17 +11,21 @@ import (
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	gigv1 "git.xsenth.com/neosenth/vihi-gen-go/gig/v1"
 	"github.com/jackc/pgx/v5"
-	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
-var ErrWorkflowProjectionConflict = errors.New("workflow projection conflict")
+var ErrWorkflowViewConflict = errors.New("workflow view conflict")
 
-type storedWorkflowProjection struct {
-	projection *chatv1.ConversationWorkflowProjection
-	ribbonJSON string
-	cardJSON   string
+type storedWorkflowView struct {
+	view           *chatv1.ConversationWorkflowView
+	ribbonJSON     string
+	detailCardJSON string
+}
+
+type storedWorkflowMessageRecord struct {
+	Message          *chatv1.Message
+	WorkflowCardJSON string
 }
 
 type mutationDecision int
@@ -70,7 +74,12 @@ func hydrateWorkflowCard(payload string) *gigv1.WorkflowCard {
 	return card
 }
 
-func resolveMonotonicMutation(existingVersion int64, existingEventID, existingPrimaryJSON, existingSecondaryJSON string, incomingVersion int64, incomingEventID, incomingPrimaryJSON, incomingSecondaryJSON string) mutationDecision {
+func resolveMonotonicMutation(
+	existingVersion int64,
+	existingEventID, existingPrimaryJSON, existingSecondaryJSON string,
+	incomingVersion int64,
+	incomingEventID, incomingPrimaryJSON, incomingSecondaryJSON string,
+) mutationDecision {
 	switch {
 	case existingVersion > incomingVersion:
 		return mutationNoop
@@ -99,34 +108,34 @@ func cloneWorkflowCard(card *gigv1.WorkflowCard) *gigv1.WorkflowCard {
 	return proto.Clone(card).(*gigv1.WorkflowCard)
 }
 
-func (r *ChatRepository) getStoredWorkflowProjection(
+func (r *ChatRepository) getStoredWorkflowView(
 	ctx context.Context,
 	conversationID, workflowInstanceID, viewerID string,
-) (*storedWorkflowProjection, error) {
+) (*storedWorkflowView, error) {
 	row := r.db.QueryRow(ctx, `
 		SELECT conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
-		       workflow_version, source_event_id, ribbon_item, active_card, updated_at
-		FROM conversation_workflow_projections
+		       workflow_version, source_event_id, ribbon_item, detail_card, updated_at
+		FROM conversation_workflow_views
 		WHERE conversation_id = $1::uuid
 		  AND workflow_instance_id = $2::uuid
 		  AND viewer_id = $3
 		LIMIT 1
 	`, conversationID, workflowInstanceID, viewerID)
 
-	var projection chatv1.ConversationWorkflowProjection
+	var view chatv1.ConversationWorkflowView
 	var quoteID sql.NullString
-	var ribbonJSON, cardJSON string
+	var ribbonJSON, detailCardJSON string
 	var updatedAt time.Time
 	if err := row.Scan(
-		&projection.ConversationId,
-		&projection.WorkflowInstanceId,
-		&projection.GigId,
+		&view.ConversationId,
+		&view.WorkflowInstanceId,
+		&view.GigId,
 		&quoteID,
-		&projection.ViewerId,
-		&projection.WorkflowVersion,
-		&projection.SourceEventId,
+		&view.ViewerId,
+		&view.WorkflowVersion,
+		&view.SourceEventId,
 		&ribbonJSON,
-		&cardJSON,
+		&detailCardJSON,
 		&updatedAt,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -135,26 +144,26 @@ func (r *ChatRepository) getStoredWorkflowProjection(
 		return nil, err
 	}
 	if quoteID.Valid {
-		projection.QuoteId = quoteID.String
+		view.QuoteId = quoteID.String
 	}
-	projection.RibbonItem = hydrateWorkflowRibbonItem(ribbonJSON)
-	projection.ActiveCard = hydrateWorkflowCard(cardJSON)
-	projection.UpdatedAt = updatedAt.UnixMilli()
-	return &storedWorkflowProjection{
-		projection: &projection,
-		ribbonJSON: ribbonJSON,
-		cardJSON:   cardJSON,
+	view.RibbonItem = hydrateWorkflowRibbonItem(ribbonJSON)
+	view.DetailCard = hydrateWorkflowCard(detailCardJSON)
+	view.UpdatedAt = updatedAt.UnixMilli()
+	return &storedWorkflowView{
+		view:           &view,
+		ribbonJSON:     ribbonJSON,
+		detailCardJSON: detailCardJSON,
 	}, nil
 }
 
-func (r *ChatRepository) GetConversationWorkflowProjections(
+func (r *ChatRepository) GetConversationWorkflowViews(
 	ctx context.Context,
 	conversationID, viewerID string,
-) ([]*chatv1.ConversationWorkflowProjection, error) {
+) ([]*chatv1.ConversationWorkflowView, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
-		       workflow_version, source_event_id, ribbon_item, active_card, updated_at
-		FROM conversation_workflow_projections
+		       workflow_version, source_event_id, ribbon_item, detail_card, updated_at
+		FROM conversation_workflow_views
 		WHERE conversation_id = $1::uuid
 		  AND viewer_id = $2
 		ORDER BY updated_at DESC, workflow_instance_id ASC
@@ -164,94 +173,95 @@ func (r *ChatRepository) GetConversationWorkflowProjections(
 	}
 	defer rows.Close()
 
-	var out []*chatv1.ConversationWorkflowProjection
+	var out []*chatv1.ConversationWorkflowView
 	for rows.Next() {
-		var projection chatv1.ConversationWorkflowProjection
+		var view chatv1.ConversationWorkflowView
 		var quoteID sql.NullString
-		var ribbonJSON, cardJSON string
+		var ribbonJSON, detailCardJSON string
 		var updatedAt time.Time
 		if err := rows.Scan(
-			&projection.ConversationId,
-			&projection.WorkflowInstanceId,
-			&projection.GigId,
+			&view.ConversationId,
+			&view.WorkflowInstanceId,
+			&view.GigId,
 			&quoteID,
-			&projection.ViewerId,
-			&projection.WorkflowVersion,
-			&projection.SourceEventId,
+			&view.ViewerId,
+			&view.WorkflowVersion,
+			&view.SourceEventId,
 			&ribbonJSON,
-			&cardJSON,
+			&detailCardJSON,
 			&updatedAt,
 		); err != nil {
 			return nil, err
 		}
 		if quoteID.Valid {
-			projection.QuoteId = quoteID.String
+			view.QuoteId = quoteID.String
 		}
-		projection.RibbonItem = hydrateWorkflowRibbonItem(ribbonJSON)
-		projection.ActiveCard = hydrateWorkflowCard(cardJSON)
-		projection.UpdatedAt = updatedAt.UnixMilli()
-		out = append(out, &projection)
+		view.RibbonItem = hydrateWorkflowRibbonItem(ribbonJSON)
+		view.DetailCard = hydrateWorkflowCard(detailCardJSON)
+		view.UpdatedAt = updatedAt.UnixMilli()
+		out = append(out, &view)
 	}
 	return out, rows.Err()
 }
 
-func (r *ChatRepository) UpsertConversationWorkflowProjection(
+func (r *ChatRepository) UpsertConversationWorkflowView(
 	ctx context.Context,
-	projection *chatv1.ConversationWorkflowProjection,
-) (*chatv1.ConversationWorkflowProjection, bool, error) {
-	if projection == nil {
-		return nil, false, errors.New("projection is required")
+	view *chatv1.ConversationWorkflowView,
+) (*chatv1.ConversationWorkflowView, bool, error) {
+	if view == nil {
+		return nil, false, errors.New("view is required")
 	}
-	conversationID := strings.TrimSpace(projection.GetConversationId())
-	workflowInstanceID := strings.TrimSpace(projection.GetWorkflowInstanceId())
-	viewerID := strings.TrimSpace(projection.GetViewerId())
-	sourceEventID := strings.TrimSpace(projection.GetSourceEventId())
+	conversationID := strings.TrimSpace(view.GetConversationId())
+	workflowInstanceID := strings.TrimSpace(view.GetWorkflowInstanceId())
+	viewerID := strings.TrimSpace(view.GetViewerId())
+	sourceEventID := strings.TrimSpace(view.GetSourceEventId())
 	if conversationID == "" || workflowInstanceID == "" || viewerID == "" {
 		return nil, false, errors.New("conversation_id, workflow_instance_id, and viewer_id are required")
 	}
 	if sourceEventID == "" {
 		return nil, false, errors.New("source_event_id is required")
 	}
-	if projection.GetWorkflowVersion() <= 0 {
+	if view.GetWorkflowVersion() <= 0 {
 		return nil, false, errors.New("workflow_version must be positive")
 	}
 
-	ribbonJSON, err := marshalWorkflowRibbonItem(projection.GetRibbonItem())
+	ribbonJSON, err := marshalWorkflowRibbonItem(view.GetRibbonItem())
 	if err != nil {
 		return nil, false, fmt.Errorf("marshal ribbon_item: %w", err)
 	}
-	cardJSON, err := marshalSmartCard(projection.GetActiveCard())
+	detailCardJSON, err := marshalWorkflowCardSnapshot(view.GetDetailCard())
 	if err != nil {
-		return nil, false, fmt.Errorf("marshal active_card: %w", err)
+		return nil, false, fmt.Errorf("marshal detail_card: %w", err)
 	}
-	if strings.TrimSpace(ribbonJSON) == "" || strings.TrimSpace(cardJSON) == "" {
-		return nil, false, errors.New("ribbon_item and active_card are required")
+	if strings.TrimSpace(ribbonJSON) == "" || strings.TrimSpace(detailCardJSON) == "" {
+		return nil, false, errors.New("ribbon_item and detail_card are required")
 	}
 
-	existing, err := r.getStoredWorkflowProjection(ctx, conversationID, workflowInstanceID, viewerID)
+	existing, err := r.getStoredWorkflowView(ctx, conversationID, workflowInstanceID, viewerID)
 	if err != nil {
 		return nil, false, err
 	}
 	if existing != nil {
 		switch resolveMonotonicMutation(
-			existing.projection.GetWorkflowVersion(),
-			existing.projection.GetSourceEventId(),
+			existing.view.GetWorkflowVersion(),
+			existing.view.GetSourceEventId(),
 			existing.ribbonJSON,
-			existing.cardJSON,
-			projection.GetWorkflowVersion(),
+			existing.detailCardJSON,
+			view.GetWorkflowVersion(),
 			sourceEventID,
 			ribbonJSON,
-			cardJSON,
+			detailCardJSON,
 		) {
 		case mutationNoop:
-			return existing.projection, false, nil
+			return existing.view, false, nil
 		case mutationConflict:
-			return nil, false, fmt.Errorf("%w: projection workflow=%s viewer=%s version=%d existing_event=%s incoming_event=%s",
-				ErrWorkflowProjectionConflict,
+			return nil, false, fmt.Errorf(
+				"%w: workflow=%s viewer=%s version=%d existing_event=%s incoming_event=%s",
+				ErrWorkflowViewConflict,
 				workflowInstanceID,
 				viewerID,
-				projection.GetWorkflowVersion(),
-				existing.projection.GetSourceEventId(),
+				view.GetWorkflowVersion(),
+				existing.view.GetSourceEventId(),
 				sourceEventID,
 			)
 		}
@@ -259,9 +269,9 @@ func (r *ChatRepository) UpsertConversationWorkflowProjection(
 
 	now := time.Now().UTC()
 	row := r.db.QueryRow(ctx, `
-		INSERT INTO conversation_workflow_projections (
+		INSERT INTO conversation_workflow_views (
 			conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
-			workflow_version, source_event_id, ribbon_item, active_card, created_at, updated_at
+			workflow_version, source_event_id, ribbon_item, detail_card, created_at, updated_at
 		) VALUES ($1::uuid, $2::uuid, $3, NULLIF($4, ''), $5, $6, $7, $8::jsonb, $9::jsonb, $10, $10)
 		ON CONFLICT (conversation_id, workflow_instance_id, viewer_id)
 		DO UPDATE SET
@@ -270,15 +280,15 @@ func (r *ChatRepository) UpsertConversationWorkflowProjection(
 			workflow_version = EXCLUDED.workflow_version,
 			source_event_id = EXCLUDED.source_event_id,
 			ribbon_item = EXCLUDED.ribbon_item,
-			active_card = EXCLUDED.active_card,
+			detail_card = EXCLUDED.detail_card,
 			updated_at = EXCLUDED.updated_at
-		WHERE conversation_workflow_projections.workflow_version < EXCLUDED.workflow_version
+		WHERE conversation_workflow_views.workflow_version < EXCLUDED.workflow_version
 		RETURNING conversation_id, workflow_instance_id, gig_id, quote_id, viewer_id,
 		          workflow_version, source_event_id, updated_at
-	`, conversationID, workflowInstanceID, strings.TrimSpace(projection.GetGigId()), strings.TrimSpace(projection.GetQuoteId()), viewerID,
-		projection.GetWorkflowVersion(), sourceEventID, ribbonJSON, cardJSON, now)
+	`, conversationID, workflowInstanceID, strings.TrimSpace(view.GetGigId()), strings.TrimSpace(view.GetQuoteId()), viewerID,
+		view.GetWorkflowVersion(), sourceEventID, ribbonJSON, detailCardJSON, now)
 
-	stored := &chatv1.ConversationWorkflowProjection{}
+	stored := &chatv1.ConversationWorkflowView{}
 	var storedQuoteID sql.NullString
 	var updatedAt time.Time
 	if err := row.Scan(
@@ -292,7 +302,7 @@ func (r *ChatRepository) UpsertConversationWorkflowProjection(
 		&updatedAt,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			existing, loadErr := r.getStoredWorkflowProjection(ctx, conversationID, workflowInstanceID, viewerID)
+			existing, loadErr := r.getStoredWorkflowView(ctx, conversationID, workflowInstanceID, viewerID)
 			if loadErr != nil {
 				return nil, false, loadErr
 			}
@@ -300,24 +310,25 @@ func (r *ChatRepository) UpsertConversationWorkflowProjection(
 				return nil, false, pgx.ErrNoRows
 			}
 			switch resolveMonotonicMutation(
-				existing.projection.GetWorkflowVersion(),
-				existing.projection.GetSourceEventId(),
+				existing.view.GetWorkflowVersion(),
+				existing.view.GetSourceEventId(),
 				existing.ribbonJSON,
-				existing.cardJSON,
-				projection.GetWorkflowVersion(),
+				existing.detailCardJSON,
+				view.GetWorkflowVersion(),
 				sourceEventID,
 				ribbonJSON,
-				cardJSON,
+				detailCardJSON,
 			) {
 			case mutationNoop:
-				return existing.projection, false, nil
+				return existing.view, false, nil
 			case mutationConflict:
-				return nil, false, fmt.Errorf("%w: projection workflow=%s viewer=%s version=%d existing_event=%s incoming_event=%s",
-					ErrWorkflowProjectionConflict,
+				return nil, false, fmt.Errorf(
+					"%w: workflow=%s viewer=%s version=%d existing_event=%s incoming_event=%s",
+					ErrWorkflowViewConflict,
 					workflowInstanceID,
 					viewerID,
-					projection.GetWorkflowVersion(),
-					existing.projection.GetSourceEventId(),
+					view.GetWorkflowVersion(),
+					existing.view.GetSourceEventId(),
 					sourceEventID,
 				)
 			default:
@@ -329,65 +340,40 @@ func (r *ChatRepository) UpsertConversationWorkflowProjection(
 	if storedQuoteID.Valid {
 		stored.QuoteId = storedQuoteID.String
 	}
-	stored.RibbonItem = cloneWorkflowRibbonItem(projection.GetRibbonItem())
-	stored.ActiveCard = cloneWorkflowCard(projection.GetActiveCard())
+	stored.RibbonItem = cloneWorkflowRibbonItem(view.GetRibbonItem())
+	stored.DetailCard = cloneWorkflowCard(view.GetDetailCard())
 	stored.UpdatedAt = updatedAt.UnixMilli()
 	return stored, true, nil
 }
 
-type storedSmartMessageRecord struct {
-	Message       *chatv1.Message
-	SourceEventID string
-	SmartCardJSON string
+type rowScanner interface {
+	Scan(dest ...any) error
 }
 
-func (r *ChatRepository) loadStoredSmartMessageRecord(
+func (r *ChatRepository) scanStoredWorkflowMessageRecord(
 	ctx context.Context,
-	conversationID, projectionKey, visibleToUserID string,
-) (*storedSmartMessageRecord, error) {
-	query := `
-		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.content_share_id,
-		       m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
-		       m.workflow_instance_id, m.smart_projection_key, m.smart_version, m.smart_source_event_id,
-		       m.created_at, m.updated_at,
-		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
-		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
-		FROM messages m
-		WHERE m.conversation_id = $1::uuid
-		  AND m.smart_projection_key = $2
-	`
-	args := []any{conversationID, projectionKey}
-	if strings.TrimSpace(visibleToUserID) == "" {
-		query += ` AND m.visible_to_user_id IS NULL`
-	} else {
-		query += ` AND m.visible_to_user_id = $3::uuid`
-		args = append(args, visibleToUserID)
-	}
-	query += `
-		ORDER BY m.updated_at DESC
-		LIMIT 1
-	`
-
-	row := r.db.QueryRow(ctx, query, args...)
+	row rowScanner,
+) (*storedWorkflowMessageRecord, error) {
 	var msg chatv1.Message
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
 	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
 	var mediaMetadataRaw []byte
-	var smartCardRaw []byte
+	var workflowCardRaw []byte
 	var gigID sql.NullString
-	var visibleTo, workflowInstanceID, smartProjectionKey sql.NullString
-	var smartVersion sql.NullInt64
-	var smartSourceEventID sql.NullString
+	var visibleTo, workflowInstanceID, workflowEventID, workflowEventType sql.NullString
+	var workflowAnchorKey, workflowAnchorKind sql.NullString
+	var workflowVersion sql.NullInt64
 	var content sql.NullString
 	var deliveredBy, readBy []string
 
 	if err := row.Scan(
 		&msg.Id, &msg.ConversationId, &msg.SenderId, &content, &messageTypeStr,
-		&mediaURL, &mediaThumbnailURL, &contentShareID, &mediaMetadataRaw, &smartCardRaw,
-		&gigID, &visibleTo, &workflowInstanceID, &smartProjectionKey, &smartVersion,
-		&smartSourceEventID, &createdAt, &updatedAt, &deliveredBy, &readBy,
+		&mediaURL, &mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
+		&workflowCardRaw, &gigID, &visibleTo, &workflowInstanceID,
+		&workflowEventID, &workflowVersion, &workflowEventType,
+		&workflowAnchorKey, &workflowAnchorKind, &createdAt, &updatedAt,
+		&deliveredBy, &readBy,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -412,84 +398,127 @@ func (r *ChatRepository) loadStoredSmartMessageRecord(
 		msg.GigId = gigID.String
 	}
 	if visibleTo.Valid && strings.TrimSpace(visibleTo.String) != "" {
-		v := strings.TrimSpace(visibleTo.String)
-		msg.VisibleToUserId = &v
+		value := strings.TrimSpace(visibleTo.String)
+		msg.VisibleToUserId = &value
 	}
 	if workflowInstanceID.Valid {
 		msg.WorkflowInstanceId = workflowInstanceID.String
 	}
-	if smartProjectionKey.Valid {
-		msg.SmartProjectionKey = smartProjectionKey.String
+	if workflowEventID.Valid {
+		msg.WorkflowEventId = workflowEventID.String
 	}
-	if smartVersion.Valid {
-		msg.SmartVersion = smartVersion.Int64
+	if workflowVersion.Valid {
+		msg.WorkflowVersion = workflowVersion.Int64
+	}
+	if workflowEventType.Valid {
+		msg.WorkflowEventType = workflowEventType.String
+	}
+	if workflowAnchorKey.Valid {
+		msg.WorkflowAnchorKey = workflowAnchorKey.String
+	}
+	if workflowAnchorKind.Valid {
+		msg.WorkflowAnchorKind = workflowAnchorKind.String
 	}
 	msg.MessageType = messageTypeFromString(messageTypeStr)
 	msg.CreatedAt = createdAt.UnixMilli()
 	msg.UpdatedAt = updatedAt.UnixMilli()
 	msg.DeliveredBy = deliveredBy
 	msg.ReadBy = readBy
-	hydrateSmartCard(&msg, string(smartCardRaw))
+	hydrateWorkflowCardSnapshot(&msg, string(workflowCardRaw))
 	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
 		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: userInfo.Username}
 	} else {
 		msg.Sender = &chatv1.UserSummary{Id: msg.SenderId, Username: msg.SenderId}
 	}
-	return &storedSmartMessageRecord{
-		Message:       &msg,
-		SourceEventID: strings.TrimSpace(smartSourceEventID.String),
-		SmartCardJSON: strings.TrimSpace(string(smartCardRaw)),
+	return &storedWorkflowMessageRecord{
+		Message:          &msg,
+		WorkflowCardJSON: strings.TrimSpace(string(workflowCardRaw)),
 	}, nil
 }
 
-func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1.Message, sourceEventID string) (*chatv1.Message, bool, error) {
+func (r *ChatRepository) loadStoredWorkflowAnchorMessage(
+	ctx context.Context,
+	conversationID, anchorKey, visibleToUserID string,
+) (*storedWorkflowMessageRecord, error) {
+	query := `
+		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id,
+		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
+		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
+		       m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
+		       m.created_at, m.updated_at,
+		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
+		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
+		FROM messages m
+		WHERE m.conversation_id = $1::uuid
+		  AND m.workflow_anchor_key = $2
+	`
+	args := []any{conversationID, anchorKey}
+	if strings.TrimSpace(visibleToUserID) == "" {
+		query += ` AND m.visible_to_user_id IS NULL`
+	} else {
+		query += ` AND m.visible_to_user_id = $3::uuid`
+		args = append(args, visibleToUserID)
+	}
+	query += `
+		ORDER BY m.created_at ASC, m.id ASC
+		LIMIT 1
+	`
+	return r.scanStoredWorkflowMessageRecord(ctx, r.db.QueryRow(ctx, query, args...))
+}
+
+func (r *ChatRepository) loadStoredWorkflowEventMessage(
+	ctx context.Context,
+	conversationID, workflowEventID, visibleToUserID string,
+) (*storedWorkflowMessageRecord, error) {
+	query := `
+		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id,
+		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
+		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
+		       m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
+		       m.created_at, m.updated_at,
+		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
+		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
+		FROM messages m
+		WHERE m.conversation_id = $1::uuid
+		  AND m.workflow_event_id = $2
+	`
+	args := []any{conversationID, workflowEventID}
+	if strings.TrimSpace(visibleToUserID) == "" {
+		query += ` AND m.visible_to_user_id IS NULL`
+	} else {
+		query += ` AND m.visible_to_user_id = $3::uuid`
+		args = append(args, visibleToUserID)
+	}
+	query += `
+		ORDER BY m.created_at ASC, m.id ASC
+		LIMIT 1
+	`
+	return r.scanStoredWorkflowMessageRecord(ctx, r.db.QueryRow(ctx, query, args...))
+}
+
+func (r *ChatRepository) EnsureWorkflowLiveAnchorMessage(
+	ctx context.Context,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
 	if msg == nil {
 		return nil, false, errors.New("message is required")
 	}
 	if strings.TrimSpace(msg.GetConversationId()) == "" {
 		return nil, false, errors.New("conversation_id is required")
 	}
-	if strings.TrimSpace(msg.GetSmartProjectionKey()) == "" {
-		return nil, false, errors.New("smart_projection_key is required")
-	}
-	if msg.GetSmartCard() == nil {
-		return nil, false, errors.New("smart_card is required")
-	}
 	if strings.TrimSpace(msg.GetWorkflowInstanceId()) == "" {
 		return nil, false, errors.New("workflow_instance_id is required")
 	}
-	if msg.GetSmartVersion() <= 0 {
-		if msg.GetSmartCard().GetVersion() > 0 {
-			msg.SmartVersion = msg.GetSmartCard().GetVersion()
-		} else {
-			return nil, false, errors.New("smart_version is required")
-		}
+	if strings.TrimSpace(msg.GetVisibleToUserId()) == "" {
+		return nil, false, errors.New("visible_to_user_id is required for workflow live anchor")
 	}
-	if card := msg.GetSmartCard(); card != nil {
-		if card.GetVersion() > 0 && card.GetVersion() != msg.GetSmartVersion() {
-			return nil, false, errors.New("smart_version must match smart_card.version")
-		}
-		if cardWorkflowID := strings.TrimSpace(card.GetWorkflowInstanceId()); cardWorkflowID != "" && cardWorkflowID != strings.TrimSpace(msg.GetWorkflowInstanceId()) {
-			return nil, false, errors.New("workflow_instance_id must match smart_card.workflow_instance_id")
-		}
-		if cardProjectionKey := strings.TrimSpace(card.GetProjectionKey()); cardProjectionKey != "" && cardProjectionKey != strings.TrimSpace(msg.GetSmartProjectionKey()) {
-			return nil, false, errors.New("smart_projection_key must match smart_card.projection_key")
-		}
-		if cardGigID := strings.TrimSpace(card.GetGigId()); cardGigID != "" && strings.TrimSpace(msg.GetGigId()) != "" && cardGigID != strings.TrimSpace(msg.GetGigId()) {
-			return nil, false, errors.New("gig_id must match smart_card.gig_id")
-		}
+	if strings.TrimSpace(msg.GetWorkflowAnchorKey()) == "" {
+		return nil, false, errors.New("workflow_anchor_key is required")
 	}
 
-	payload, err := marshalSmartCard(msg.GetSmartCard())
-	if err != nil {
-		return nil, false, err
-	}
-	sourceEventID = strings.TrimSpace(sourceEventID)
-	if sourceEventID == "" {
-		return nil, false, errors.New("source_event_id is required")
-	}
-
-	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_SMART
+	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR
 	createdAt := time.UnixMilli(msg.GetCreatedAt())
 	updatedAt := time.UnixMilli(msg.GetUpdatedAt())
 	if msg.GetCreatedAt() == 0 {
@@ -499,93 +528,175 @@ func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1
 		updatedAt = createdAt
 	}
 
-	var visibleTo any
-	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
-		visibleTo = v
-	}
-	var gigID any
-	if v := strings.TrimSpace(msg.GetGigId()); v != "" {
-		gigID = v
-	}
-
-	existing, err := r.loadStoredSmartMessageRecord(ctx, msg.GetConversationId(), msg.GetSmartProjectionKey(), msg.GetVisibleToUserId())
+	existing, err := r.loadStoredWorkflowAnchorMessage(
+		ctx,
+		msg.GetConversationId(),
+		msg.GetWorkflowAnchorKey(),
+		msg.GetVisibleToUserId(),
+	)
 	if err != nil {
 		return nil, false, err
 	}
 	if existing != nil {
-		switch resolveMonotonicMutation(
-			existing.Message.GetSmartVersion(),
-			existing.SourceEventID,
-			existing.SmartCardJSON,
-			existing.Message.GetSenderId(),
-			msg.GetSmartVersion(),
-			sourceEventID,
-			strings.TrimSpace(payload),
-			msg.GetSenderId(),
-		) {
-		case mutationNoop:
-			return existing.Message, false, nil
-		case mutationConflict:
-			return nil, false, fmt.Errorf("%w: smart_message workflow=%s projection=%s version=%d existing_event=%s incoming_event=%s",
-				ErrWorkflowProjectionConflict,
-				msg.GetWorkflowInstanceId(),
-				msg.GetSmartProjectionKey(),
-				msg.GetSmartVersion(),
-				existing.SourceEventID,
-				sourceEventID,
-			)
-		}
+		return existing.Message, false, nil
 	}
 
 	mediaMetadataJSON := []byte("{}")
+	var gigID any
+	if v := strings.TrimSpace(msg.GetGigId()); v != "" {
+		gigID = v
+	}
+	var anchorKind any
+	if v := strings.TrimSpace(msg.GetWorkflowAnchorKind()); v != "" {
+		anchorKind = v
+	}
 
-	var appliedMessageID string
+	var appliedID string
+	err = r.db.QueryRow(ctx, `
+		INSERT INTO messages (
+			id, conversation_id, sender_id, content, message_type, media_metadata,
+			gig_id, visible_to_user_id, workflow_instance_id, workflow_version,
+			workflow_anchor_key, workflow_anchor_kind, created_at, updated_at
+		) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		ON CONFLICT (conversation_id, workflow_anchor_key, visible_to_user_id)
+		WHERE workflow_anchor_key IS NOT NULL AND visible_to_user_id IS NOT NULL
+		DO NOTHING
+		RETURNING id
+	`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
+		gigID, msg.GetVisibleToUserId(), msg.GetWorkflowInstanceId(), msg.GetWorkflowVersion(),
+		msg.GetWorkflowAnchorKey(), anchorKind, createdAt, updatedAt).Scan(&appliedID)
+	applied := true
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, false, err
+		}
+		applied = false
+	}
+
+	stored, err := r.loadStoredWorkflowAnchorMessage(
+		ctx,
+		msg.GetConversationId(),
+		msg.GetWorkflowAnchorKey(),
+		msg.GetVisibleToUserId(),
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	if stored == nil {
+		return nil, false, pgx.ErrNoRows
+	}
+	_ = appliedID
+	return stored.Message, applied, nil
+}
+
+func (r *ChatRepository) InsertWorkflowEventMessage(
+	ctx context.Context,
+	msg *chatv1.Message,
+) (*chatv1.Message, bool, error) {
+	if msg == nil {
+		return nil, false, errors.New("message is required")
+	}
+	if strings.TrimSpace(msg.GetConversationId()) == "" {
+		return nil, false, errors.New("conversation_id is required")
+	}
+	if strings.TrimSpace(msg.GetWorkflowInstanceId()) == "" {
+		return nil, false, errors.New("workflow_instance_id is required")
+	}
+	if strings.TrimSpace(msg.GetWorkflowEventId()) == "" {
+		return nil, false, errors.New("workflow_event_id is required")
+	}
+	if msg.GetWorkflowCardSnapshot() == nil {
+		return nil, false, errors.New("workflow_card_snapshot is required")
+	}
+	if msg.GetWorkflowVersion() <= 0 {
+		msg.WorkflowVersion = msg.GetWorkflowCardSnapshot().GetVersion()
+	}
+	if msg.GetWorkflowVersion() <= 0 {
+		return nil, false, errors.New("workflow_version is required")
+	}
+	if strings.TrimSpace(msg.GetWorkflowEventType()) == "" {
+		return nil, false, errors.New("workflow_event_type is required")
+	}
+
+	msg.MessageType = chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT
+	payload, err := marshalWorkflowCardSnapshot(msg.GetWorkflowCardSnapshot())
+	if err != nil {
+		return nil, false, err
+	}
+
+	existing, err := r.loadStoredWorkflowEventMessage(
+		ctx,
+		msg.GetConversationId(),
+		msg.GetWorkflowEventId(),
+		msg.GetVisibleToUserId(),
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	if existing != nil {
+		if existing.Message.GetWorkflowVersion() == msg.GetWorkflowVersion() &&
+			existing.Message.GetWorkflowEventType() == msg.GetWorkflowEventType() &&
+			existing.WorkflowCardJSON == strings.TrimSpace(payload) {
+			return existing.Message, false, nil
+		}
+		return nil, false, fmt.Errorf(
+			"%w: workflow_event_id=%s workflow=%s",
+			ErrWorkflowViewConflict,
+			msg.GetWorkflowEventId(),
+			msg.GetWorkflowInstanceId(),
+		)
+	}
+
+	createdAt := time.UnixMilli(msg.GetCreatedAt())
+	updatedAt := time.UnixMilli(msg.GetUpdatedAt())
+	if msg.GetCreatedAt() == 0 {
+		createdAt = time.Now().UTC()
+	}
+	if msg.GetUpdatedAt() == 0 {
+		updatedAt = createdAt
+	}
+
+	mediaMetadataJSON := []byte("{}")
+	var gigID any
+	if v := strings.TrimSpace(msg.GetGigId()); v != "" {
+		gigID = v
+	}
+	var visibleTo any
+	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
+		visibleTo = v
+	}
+
+	var appliedID string
 	if visibleTo != nil {
 		err = r.db.QueryRow(ctx, `
 			INSERT INTO messages (
 				id, conversation_id, sender_id, content, message_type, media_metadata,
-				smart_card, gig_id, visible_to_user_id,
-				workflow_instance_id, smart_projection_key, smart_version, smart_source_event_id,
+				workflow_card_snapshot, gig_id, visible_to_user_id, workflow_instance_id,
+				workflow_event_id, workflow_version, workflow_event_type,
 				created_at, updated_at
 			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-			ON CONFLICT (conversation_id, smart_projection_key, visible_to_user_id)
-			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NOT NULL
-			DO UPDATE SET
-				smart_card = EXCLUDED.smart_card,
-				smart_version = EXCLUDED.smart_version,
-				smart_source_event_id = EXCLUDED.smart_source_event_id,
-				workflow_instance_id = EXCLUDED.workflow_instance_id,
-				gig_id = EXCLUDED.gig_id,
-				sender_id = EXCLUDED.sender_id,
-				updated_at = EXCLUDED.updated_at
-			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
+			ON CONFLICT (conversation_id, workflow_event_id, visible_to_user_id)
+			WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NOT NULL
+			DO NOTHING
 			RETURNING id
 		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
-			payload, gigID, visibleTo,
-			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), sourceEventID, createdAt, updatedAt).Scan(&appliedMessageID)
+			payload, gigID, visibleTo, msg.GetWorkflowInstanceId(), msg.GetWorkflowEventId(),
+			msg.GetWorkflowVersion(), msg.GetWorkflowEventType(), createdAt, updatedAt).Scan(&appliedID)
 	} else {
 		err = r.db.QueryRow(ctx, `
 			INSERT INTO messages (
 				id, conversation_id, sender_id, content, message_type, media_metadata,
-				smart_card, gig_id,
-				workflow_instance_id, smart_projection_key, smart_version, smart_source_event_id,
+				workflow_card_snapshot, gig_id, workflow_instance_id,
+				workflow_event_id, workflow_version, workflow_event_type,
 				created_at, updated_at
 			) VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-			ON CONFLICT (conversation_id, smart_projection_key)
-			WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL
-			DO UPDATE SET
-				smart_card = EXCLUDED.smart_card,
-				smart_version = EXCLUDED.smart_version,
-				smart_source_event_id = EXCLUDED.smart_source_event_id,
-				workflow_instance_id = EXCLUDED.workflow_instance_id,
-				gig_id = EXCLUDED.gig_id,
-				sender_id = EXCLUDED.sender_id,
-				updated_at = EXCLUDED.updated_at
-			WHERE COALESCE(messages.smart_version, 0) < EXCLUDED.smart_version
+			ON CONFLICT (conversation_id, workflow_event_id)
+			WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NULL
+			DO NOTHING
 			RETURNING id
 		`, msg.Id, msg.ConversationId, msg.SenderId, msg.MessageType.String(), mediaMetadataJSON,
-			payload, gigID,
-			msg.GetWorkflowInstanceId(), msg.GetSmartProjectionKey(), msg.GetSmartVersion(), sourceEventID, createdAt, updatedAt).Scan(&appliedMessageID)
+			payload, gigID, msg.GetWorkflowInstanceId(), msg.GetWorkflowEventId(),
+			msg.GetWorkflowVersion(), msg.GetWorkflowEventType(), createdAt, updatedAt).Scan(&appliedID)
 	}
 	applied := true
 	if err != nil {
@@ -595,41 +706,43 @@ func (r *ChatRepository) UpsertSmartCardMessage(ctx context.Context, msg *chatv1
 		applied = false
 	}
 
-	stored, loadErr := r.loadStoredSmartMessageRecord(ctx, msg.GetConversationId(), msg.GetSmartProjectionKey(), msg.GetVisibleToUserId())
-	if loadErr != nil {
-		return nil, false, loadErr
+	stored, err := r.loadStoredWorkflowEventMessage(
+		ctx,
+		msg.GetConversationId(),
+		msg.GetWorkflowEventId(),
+		msg.GetVisibleToUserId(),
+	)
+	if err != nil {
+		return nil, false, err
 	}
 	if stored == nil {
 		return nil, false, pgx.ErrNoRows
 	}
-	if !applied {
-		switch resolveMonotonicMutation(
-			stored.Message.GetSmartVersion(),
-			stored.SourceEventID,
-			stored.SmartCardJSON,
-			stored.Message.GetSenderId(),
-			msg.GetSmartVersion(),
-			sourceEventID,
-			strings.TrimSpace(payload),
-			msg.GetSenderId(),
-		) {
-		case mutationNoop:
-			return stored.Message, false, nil
-		case mutationConflict:
-			return nil, false, fmt.Errorf("%w: smart_message workflow=%s projection=%s version=%d existing_event=%s incoming_event=%s",
-				ErrWorkflowProjectionConflict,
-				msg.GetWorkflowInstanceId(),
-				msg.GetSmartProjectionKey(),
-				msg.GetSmartVersion(),
-				stored.SourceEventID,
-				sourceEventID,
-			)
-		default:
-			return stored.Message, false, nil
+	_ = appliedID
+	return stored.Message, applied, nil
+}
+
+func parseViewerIDFromProjectionKey(projectionKey string) string {
+	parts := strings.Split(strings.TrimSpace(projectionKey), ":")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "viewer" {
+			return strings.TrimSpace(parts[i+1])
 		}
 	}
-	_ = appliedMessageID
-	return stored.Message, true, nil
+	return ""
+}
+
+func (r *ChatRepository) BackfillMessageDeliveriesFromReads(ctx context.Context) (int64, error) {
+	result, err := r.db.Exec(ctx, `
+		INSERT INTO message_deliveries (message_id, user_id, delivered_at)
+		SELECT mr.message_id, mr.user_id, mr.read_at
+		FROM message_reads mr
+		ON CONFLICT (message_id, user_id) DO NOTHING
+	`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 func (r *ChatRepository) MarkMessageDelivered(ctx context.Context, conversationID, messageID, userID string) (*chatv1.MessageDelivered, bool, error) {
@@ -680,130 +793,4 @@ func (r *ChatRepository) GetMessageSenderID(ctx context.Context, conversationID,
 		return "", err
 	}
 	return strings.TrimSpace(senderID), nil
-}
-
-func ribbonItemFromWorkflowCard(card *gigv1.WorkflowCard) *gigv1.WorkflowRibbonItem {
-	if card == nil {
-		return nil
-	}
-	ribbon := &gigv1.WorkflowRibbonItem{
-		WorkflowInstanceId:   card.GetWorkflowInstanceId(),
-		GigId:                card.GetGigId(),
-		QuoteId:              card.GetQuoteId(),
-		ConversationId:       card.GetConversationId(),
-		ViewerRole:           card.GetViewerRole(),
-		WorkflowState:        card.GetWorkflowState(),
-		Version:              card.GetVersion(),
-		Title:                strings.TrimSpace(card.GetTitle()),
-		Description:          strings.TrimSpace(card.GetBody()),
-		TruncatedDescription: strings.TrimSpace(card.GetBody()),
-		StateLabel:           strings.TrimSpace(card.GetStateLabel()),
-		MediaUrl:             strings.TrimSpace(card.GetMediaUrl()),
-		ContentId:            strings.TrimSpace(card.GetContentId()),
-		RequiresAttention:    card.GetRequiresAttention(),
-		SortUpdatedAt:        card.GetUpdatedAt(),
-		IsTerminal:           card.GetIsTerminal(),
-		Price:                card.GetPrice(),
-		Currency:             strings.TrimSpace(card.GetCurrency()),
-	}
-	if len(card.GetActions()) > 0 {
-		ribbon.PrimaryAction = proto.Clone(card.GetActions()[0]).(*gigv1.WorkflowAction)
-	}
-	if len(card.GetActions()) > 1 {
-		ribbon.SecondaryActions = make([]*gigv1.WorkflowAction, 0, len(card.GetActions())-1)
-		for _, action := range card.GetActions()[1:] {
-			ribbon.SecondaryActions = append(ribbon.SecondaryActions, proto.Clone(action).(*gigv1.WorkflowAction))
-		}
-	}
-	return ribbon
-}
-
-func parseViewerIDFromProjectionKey(projectionKey string) string {
-	parts := strings.Split(strings.TrimSpace(projectionKey), ":")
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == "viewer" {
-			return strings.TrimSpace(parts[i+1])
-		}
-	}
-	return ""
-}
-
-func (r *ChatRepository) BackfillMessageDeliveriesFromReads(ctx context.Context) (int64, error) {
-	result, err := r.db.Exec(ctx, `
-		INSERT INTO message_deliveries (message_id, user_id, delivered_at)
-		SELECT mr.message_id, mr.user_id, mr.read_at
-		FROM message_reads mr
-		ON CONFLICT (message_id, user_id) DO NOTHING
-	`)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-func (r *ChatRepository) BackfillWorkflowProjectionsFromSmartMessages(ctx context.Context) (int, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT conversation_id, workflow_instance_id, gig_id, visible_to_user_id,
-		       smart_projection_key, smart_version, smart_source_event_id, smart_card
-		FROM messages
-		WHERE is_deleted = false
-		  AND message_type = 'MESSAGE_TYPE_SMART'
-		  AND smart_projection_key LIKE 'workflow:%:viewer:%:active'
-		  AND smart_card IS NOT NULL
-		ORDER BY updated_at ASC
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
-	applied := 0
-	for rows.Next() {
-		var conversationID, workflowInstanceID string
-		var gigID sql.NullString
-		var visibleTo sql.NullString
-		var projectionKey string
-		var version int64
-		var sourceEventID sql.NullString
-		var smartCardRaw []byte
-		if err := rows.Scan(&conversationID, &workflowInstanceID, &gigID, &visibleTo, &projectionKey, &version, &sourceEventID, &smartCardRaw); err != nil {
-			return applied, err
-		}
-		card := hydrateWorkflowCard(string(smartCardRaw))
-		ribbon := ribbonItemFromWorkflowCard(card)
-		if card == nil || ribbon == nil {
-			continue
-		}
-		viewerID := strings.TrimSpace(visibleTo.String)
-		if viewerID == "" {
-			viewerID = parseViewerIDFromProjectionKey(projectionKey)
-		}
-		if viewerID == "" {
-			continue
-		}
-		projection := &chatv1.ConversationWorkflowProjection{
-			ConversationId:     conversationID,
-			WorkflowInstanceId: workflowInstanceID,
-			GigId:              strings.TrimSpace(gigID.String),
-			QuoteId:            strings.TrimSpace(card.GetQuoteId()),
-			ViewerId:           viewerID,
-			WorkflowVersion:    version,
-			SourceEventId:      strings.TrimSpace(sourceEventID.String),
-			RibbonItem:         ribbon,
-			ActiveCard:         card,
-		}
-		if projection.GetSourceEventId() == "" {
-			projection.SourceEventId = fmt.Sprintf("backfill:%s:%s:%d", conversationID, projectionKey, version)
-		}
-		if _, projectionApplied, err := r.UpsertConversationWorkflowProjection(ctx, projection); err != nil {
-			if errors.Is(err, ErrWorkflowProjectionConflict) {
-				log.Warn().Err(err).Str("conversation_id", conversationID).Str("projection_key", projectionKey).Msg("workflow projection backfill conflict")
-				continue
-			}
-			return applied, err
-		} else if projectionApplied {
-			applied++
-		}
-	}
-	return applied, rows.Err()
 }

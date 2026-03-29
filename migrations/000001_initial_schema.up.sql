@@ -1,3 +1,14 @@
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_user WHERE usename = current_user AND usesuper = true) THEN
+        CREATE EXTENSION IF NOT EXISTS pgcrypto;
+    ELSE
+        IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
+             RAISE NOTICE 'Extension "pgcrypto" not found and user % does not have permissions to create it.', current_user;
+        END IF;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     type VARCHAR(20) NOT NULL,
@@ -34,7 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_conversations_direct_pair_lookup
       AND direct_user_high IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS messages (
-    id UUID NOT NULL DEFAULT gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
     sender_id VARCHAR(255) NOT NULL,
     content TEXT,
@@ -43,23 +54,26 @@ CREATE TABLE IF NOT EXISTS messages (
     media_thumbnail_url TEXT,
     media_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     content_share_id VARCHAR(255),
-    reply_to_id UUID,
+    reply_to_id UUID REFERENCES messages(id) ON DELETE SET NULL,
     location_data JSONB,
     file_data JSONB,
-    smart_card JSONB,
+    workflow_card_snapshot JSONB,
     gig_id VARCHAR(255),
     visible_to_user_id VARCHAR(255),
     workflow_instance_id UUID,
-    smart_projection_key VARCHAR(160),
-    smart_version BIGINT NOT NULL DEFAULT 0,
+    workflow_event_id VARCHAR(160),
+    workflow_version BIGINT NOT NULL DEFAULT 0,
+    workflow_event_type TEXT,
+    workflow_anchor_key VARCHAR(160),
+    workflow_anchor_kind TEXT,
     is_deleted BOOLEAN DEFAULT false,
     created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW(),
-    PRIMARY KEY (id, created_at)
+    updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
-    ON messages(conversation_id, created_at DESC);
+    ON messages(conversation_id, created_at DESC)
+    WHERE is_deleted = false;
 CREATE INDEX IF NOT EXISTS idx_messages_sender
     ON messages(sender_id);
 CREATE INDEX IF NOT EXISTS idx_messages_location_data
@@ -75,19 +89,25 @@ CREATE INDEX IF NOT EXISTS idx_messages_visible_to_user_id
 CREATE INDEX IF NOT EXISTS idx_messages_workflow_instance_id
     ON messages(workflow_instance_id)
     WHERE workflow_instance_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_messages_smart_projection_key
-    ON messages(smart_projection_key)
-    WHERE smart_projection_key IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_smart_projection_shared
-    ON messages(conversation_id, smart_projection_key)
-    WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_smart_projection_visible
-    ON messages(conversation_id, smart_projection_key, visible_to_user_id)
-    WHERE smart_projection_key IS NOT NULL AND visible_to_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_workflow_event_id
+    ON messages(workflow_event_id)
+    WHERE workflow_event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_workflow_anchor_key
+    ON messages(workflow_anchor_key)
+    WHERE workflow_anchor_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_event_shared
+    ON messages(conversation_id, workflow_event_id)
+    WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_event_visible
+    ON messages(conversation_id, workflow_event_id, visible_to_user_id)
+    WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_anchor_visible
+    ON messages(conversation_id, workflow_anchor_key, visible_to_user_id)
+    WHERE workflow_anchor_key IS NOT NULL AND visible_to_user_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS message_reads (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    message_id UUID NOT NULL,
+    message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     user_id VARCHAR(255) NOT NULL,
     read_at TIMESTAMPTZ DEFAULT NOW()
 );

@@ -1,6 +1,6 @@
 services:
-  timescale:
-    image: timescale/timescaledb:latest-pg16
+  postgres:
+    image: postgres:16-alpine
     environment:
       POSTGRES_DB: vihi_chat
       POSTGRES_USER: vihi
@@ -8,7 +8,7 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - timescale_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
 
   minio:
     image: minio/minio:latest
@@ -28,5 +28,5 @@ services:
       - "6379:6379"
 
 volumes:
-  timescale_data:
+  postgres_data:
   minio_data:

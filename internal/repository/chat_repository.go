@@ -115,8 +115,10 @@ func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
 		return chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 	case "MESSAGE_TYPE_LOCATION":
 		return chatv1.MessageType_MESSAGE_TYPE_LOCATION
-	case "MESSAGE_TYPE_SMART":
-		return chatv1.MessageType_MESSAGE_TYPE_SMART
+	case "MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR":
+		return chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR
+	case "MESSAGE_TYPE_WORKFLOW_EVENT":
+		return chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT
 	default:
 		return chatv1.MessageType_MESSAGE_TYPE_TEXT
 	}
@@ -136,7 +138,7 @@ func messagePreviewText(content, messageTypeStr string) string {
 		return "sent a document"
 	case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
 		return "shared a location"
-	case chatv1.MessageType_MESSAGE_TYPE_SMART:
+	case chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR, chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT:
 		return "sent an update"
 	default:
 		return "sent a message"
@@ -154,7 +156,7 @@ func decodeMediaMetadata(raw []byte) map[string]string {
 	return out
 }
 
-func marshalSmartCard(card *gigv1.WorkflowCard) (string, error) {
+func marshalWorkflowCardSnapshot(card *gigv1.WorkflowCard) (string, error) {
 	if card == nil {
 		return "", nil
 	}
@@ -168,8 +170,12 @@ func marshalSmartCard(card *gigv1.WorkflowCard) (string, error) {
 	return string(bytes), nil
 }
 
-func hydrateSmartCard(msg *chatv1.Message, payload string) {
-	if msg == nil || msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_SMART {
+func hydrateWorkflowCardSnapshot(msg *chatv1.Message, payload string) {
+	if msg == nil {
+		return
+	}
+	if msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR &&
+		msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
 		return
 	}
 	payload = strings.TrimSpace(payload)
@@ -180,15 +186,20 @@ func hydrateSmartCard(msg *chatv1.Message, payload string) {
 	if err := protojson.Unmarshal([]byte(payload), card); err != nil {
 		return
 	}
-	msg.SmartCard = card
+	msg.WorkflowCardSnapshot = card
 	if msg.WorkflowInstanceId == "" {
 		msg.WorkflowInstanceId = strings.TrimSpace(card.GetWorkflowInstanceId())
 	}
-	if msg.SmartProjectionKey == "" {
-		msg.SmartProjectionKey = strings.TrimSpace(card.GetProjectionKey())
+	if msg.WorkflowAnchorKey == "" &&
+		msg.MessageType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR {
+		msg.WorkflowAnchorKey = fmt.Sprintf(
+			"workflow:%s:viewer:%s:live",
+			strings.TrimSpace(card.GetWorkflowInstanceId()),
+			strings.TrimSpace(msg.GetVisibleToUserId()),
+		)
 	}
-	if msg.SmartVersion == 0 {
-		msg.SmartVersion = card.GetVersion()
+	if msg.WorkflowVersion == 0 {
+		msg.WorkflowVersion = card.GetVersion()
 	}
 }
 
@@ -735,14 +746,14 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if msg.ContentShareId != "" {
 		contentShareID = msg.ContentShareId
 	}
-	var smartCardJSON, gigID interface{}
-	if msg.GetSmartCard() != nil {
-		payload, err := marshalSmartCard(msg.GetSmartCard())
+	var workflowCardJSON, gigID interface{}
+	if msg.GetWorkflowCardSnapshot() != nil {
+		payload, err := marshalWorkflowCardSnapshot(msg.GetWorkflowCardSnapshot())
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(payload) != "" {
-			smartCardJSON = payload
+			workflowCardJSON = payload
 		}
 	}
 	if msg.GigId != "" {
@@ -752,12 +763,21 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
 		visibleTo = v
 	}
-	var workflowInstanceID, smartProjectionKey interface{}
+	var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind interface{}
 	if v := strings.TrimSpace(msg.GetWorkflowInstanceId()); v != "" {
 		workflowInstanceID = v
 	}
-	if v := strings.TrimSpace(msg.GetSmartProjectionKey()); v != "" {
-		smartProjectionKey = v
+	if v := strings.TrimSpace(msg.GetWorkflowEventId()); v != "" {
+		workflowEventID = v
+	}
+	if v := strings.TrimSpace(msg.GetWorkflowEventType()); v != "" {
+		workflowEventType = v
+	}
+	if v := strings.TrimSpace(msg.GetWorkflowAnchorKey()); v != "" {
+		workflowAnchorKey = v
+	}
+	if v := strings.TrimSpace(msg.GetWorkflowAnchorKind()); v != "" {
+		workflowAnchorKind = v
 	}
 	mediaMetadata := msg.GetMediaMetadata()
 	if mediaMetadata == nil {
@@ -772,14 +792,17 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
             media_url, media_thumbnail_url, content_share_id,
-            media_metadata, smart_card, gig_id, visible_to_user_id,
-            workflow_instance_id, smart_projection_key, smart_version,
+            media_metadata, workflow_card_snapshot, gig_id, visible_to_user_id,
+            workflow_instance_id, workflow_event_id, workflow_version,
+            workflow_event_type, workflow_anchor_key, workflow_anchor_kind,
             created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
 		msg.MessageType.String(), mediaURL, mediaThumbnailURL, contentShareID,
-		mediaMetadataJSON, smartCardJSON, gigID, visibleTo,
-		workflowInstanceID, smartProjectionKey, msg.GetSmartVersion(), createdAt, updatedAt)
+		mediaMetadataJSON, workflowCardJSON, gigID, visibleTo,
+		workflowInstanceID, workflowEventID, msg.GetWorkflowVersion(),
+		workflowEventType, workflowAnchorKey, workflowAnchorKind,
+		createdAt, updatedAt)
 	return err
 }
 
@@ -787,8 +810,9 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
                m.media_url, m.media_thumbnail_url, m.content_share_id,
-               m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
-               m.workflow_instance_id, m.smart_projection_key, m.smart_version,
+               m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
+               m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
+               m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
                m.created_at, m.updated_at,
                COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
                COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
@@ -832,18 +856,19 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var createdAt, updatedAt time.Time
 		var mediaUrl, mediaThumbnailUrl, contentShareID sql.NullString
 		var mediaMetadataRaw []byte
-		var smartCardRaw []byte
+		var workflowCardRaw []byte
 		var gigID sql.NullString
 		var visibleTo sql.NullString
-		var workflowInstanceID, smartProjectionKey sql.NullString
-		var smartVersion sql.NullInt64
+		var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind sql.NullString
+		var workflowVersion sql.NullInt64
 		var content sql.NullString
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
 			&mediaThumbnailUrl, &contentShareID, &mediaMetadataRaw,
-			&smartCardRaw, &gigID, &visibleTo,
-			&workflowInstanceID, &smartProjectionKey, &smartVersion,
+			&workflowCardRaw, &gigID, &visibleTo,
+			&workflowInstanceID, &workflowEventID, &workflowVersion,
+			&workflowEventType, &workflowAnchorKey, &workflowAnchorKind,
 			&createdAt, &updatedAt, &deliveredBy, &readBy)
 		if err != nil {
 			return nil, false, err
@@ -880,11 +905,20 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		if workflowInstanceID.Valid {
 			msg.WorkflowInstanceId = workflowInstanceID.String
 		}
-		if smartProjectionKey.Valid {
-			msg.SmartProjectionKey = smartProjectionKey.String
+		if workflowEventID.Valid {
+			msg.WorkflowEventId = workflowEventID.String
 		}
-		if smartVersion.Valid {
-			msg.SmartVersion = smartVersion.Int64
+		if workflowVersion.Valid {
+			msg.WorkflowVersion = workflowVersion.Int64
+		}
+		if workflowEventType.Valid {
+			msg.WorkflowEventType = workflowEventType.String
+		}
+		if workflowAnchorKey.Valid {
+			msg.WorkflowAnchorKey = workflowAnchorKey.String
+		}
+		if workflowAnchorKind.Valid {
+			msg.WorkflowAnchorKind = workflowAnchorKind.String
 		}
 
 		msg.MessageType = messageTypeFromString(messageTypeStr)
@@ -895,7 +929,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 
 		msg.DeliveredBy = deliveredBy
 		msg.ReadBy = readBy
-		hydrateSmartCard(&msg, string(smartCardRaw))
+		hydrateWorkflowCardSnapshot(&msg, string(workflowCardRaw))
 		messages = append(messages, &msg)
 	}
 
@@ -952,8 +986,9 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	row := r.db.QueryRow(ctx, `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
 		       m.media_url, m.media_thumbnail_url, m.content_share_id,
-		       m.media_metadata, m.smart_card, m.gig_id, m.visible_to_user_id,
-		       m.workflow_instance_id, m.smart_projection_key, m.smart_version,
+		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
+		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
+		       m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
 		       m.created_at, m.updated_at,
 		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
 		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
@@ -967,18 +1002,19 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var createdAt, updatedAt time.Time
 	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
 	var mediaMetadataRaw []byte
-	var smartCardRaw []byte
+	var workflowCardRaw []byte
 	var gigID sql.NullString
 	var visibleTo sql.NullString
-	var workflowInstanceID, smartProjectionKey sql.NullString
-	var smartVersion sql.NullInt64
+	var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind sql.NullString
+	var workflowVersion sql.NullInt64
 	var content sql.NullString
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
 		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
-		&smartCardRaw, &gigID, &visibleTo,
-		&workflowInstanceID, &smartProjectionKey, &smartVersion,
+		&workflowCardRaw, &gigID, &visibleTo,
+		&workflowInstanceID, &workflowEventID, &workflowVersion,
+		&workflowEventType, &workflowAnchorKey, &workflowAnchorKind,
 		&createdAt, &updatedAt, &deliveredBy, &readBy); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -1009,11 +1045,20 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	if workflowInstanceID.Valid {
 		msg.WorkflowInstanceId = workflowInstanceID.String
 	}
-	if smartProjectionKey.Valid {
-		msg.SmartProjectionKey = smartProjectionKey.String
+	if workflowEventID.Valid {
+		msg.WorkflowEventId = workflowEventID.String
 	}
-	if smartVersion.Valid {
-		msg.SmartVersion = smartVersion.Int64
+	if workflowVersion.Valid {
+		msg.WorkflowVersion = workflowVersion.Int64
+	}
+	if workflowEventType.Valid {
+		msg.WorkflowEventType = workflowEventType.String
+	}
+	if workflowAnchorKey.Valid {
+		msg.WorkflowAnchorKey = workflowAnchorKey.String
+	}
+	if workflowAnchorKind.Valid {
+		msg.WorkflowAnchorKind = workflowAnchorKind.String
 	}
 
 	msg.MessageType = messageTypeFromString(messageTypeStr)
@@ -1022,7 +1067,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	msg.UpdatedAt = updatedAt.UnixMilli()
 	msg.DeliveredBy = deliveredBy
 	msg.ReadBy = readBy
-	hydrateSmartCard(&msg, string(smartCardRaw))
+	hydrateWorkflowCardSnapshot(&msg, string(workflowCardRaw))
 
 	if userInfo, err := r.userClient.GetUser(ctx, msg.SenderId); err == nil && userInfo != nil {
 		msg.Sender = &chatv1.UserSummary{

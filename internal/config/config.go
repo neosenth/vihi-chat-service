@@ -147,10 +147,9 @@ func Load() (*Config, error) {
 			MaxPageSize:     getEnvInt("MAX_PAGE_SIZE", 100),
 			ServiceName:     getEnv("SERVICE_NAME", "chat-service"),
 			InternalEndpoints: map[string]bool{
-				"/chat.v1.InternalChatService/GetOrCreateConversationInternal":  true,
-				"/chat.v1.InternalChatService/SendMessageInternal":              true,
-				"/chat.v1.InternalChatService/UpsertSmartCardInternal":          true,
-				"/chat.v1.InternalChatService/UpsertWorkflowProjectionInternal": true,
+				"/chat.v1.InternalChatService/GetOrCreateConversationInternal": true,
+				"/chat.v1.InternalChatService/SendMessageInternal":             true,
+				"/chat.v1.InternalChatService/ApplyWorkflowEventInternal":      true,
 			},
 			MediaAuthSecret: getEnv("MEDIA_CDN_AUTH_SECRET", ""),
 			MediaCDNDomain:  getEnv("MEDIA_CDN_DOMAIN", ""),

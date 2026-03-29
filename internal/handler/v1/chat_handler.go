@@ -765,6 +765,14 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 	if baseView == nil {
 		baseView = workerView
 	}
+	if posterView == nil || workerView == nil {
+		log.Warn().
+			Str("event_id", sourceEventID).
+			Str("workflow_instance_id", strings.TrimSpace(baseView.GetWorkflowInstanceId())).
+			Bool("has_poster_view", posterView != nil).
+			Bool("has_worker_view", workerView != nil).
+			Msg("workflow event missing one viewer-scoped workflow view")
+	}
 	convID := strings.TrimSpace(baseView.GetConversationId())
 	if convID == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
@@ -793,6 +801,8 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 	}
 
 	resp := &chatv1.ApplyWorkflowEventResponse{}
+	appliedViews := make([]*chatv1.ConversationWorkflowView, 0, 2)
+	appliedAnchors := make([]*chatv1.Message, 0, 2)
 	if posterView != nil {
 		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, userID, posterView, participants)
 		if err != nil {
@@ -804,6 +814,19 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		}
 		resp.PosterViewApplied = viewApplied
 		resp.PosterAnchorApplied = anchorApplied
+		if viewApplied && storedView != nil {
+			appliedViews = append(appliedViews, storedView)
+		} else if storedView != nil {
+			log.Debug().
+				Str("event_id", sourceEventID).
+				Str("workflow_instance_id", storedView.GetWorkflowInstanceId()).
+				Str("viewer_id", storedView.GetViewerId()).
+				Int64("workflow_version", storedView.GetWorkflowVersion()).
+				Msg("skipped workflow view realtime publish because stored view is already current")
+		}
+		if anchorApplied && storedAnchor != nil {
+			appliedAnchors = append(appliedAnchors, storedAnchor)
+		}
 	}
 	if workerView != nil {
 		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, userID, workerView, participants)
@@ -816,6 +839,19 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		}
 		resp.WorkerViewApplied = viewApplied
 		resp.WorkerAnchorApplied = anchorApplied
+		if viewApplied && storedView != nil {
+			appliedViews = append(appliedViews, storedView)
+		} else if storedView != nil {
+			log.Debug().
+				Str("event_id", sourceEventID).
+				Str("workflow_instance_id", storedView.GetWorkflowInstanceId()).
+				Str("viewer_id", storedView.GetViewerId()).
+				Int64("workflow_version", storedView.GetWorkflowVersion()).
+				Msg("skipped workflow view realtime publish because stored view is already current")
+		}
+		if anchorApplied && storedAnchor != nil {
+			appliedAnchors = append(appliedAnchors, storedAnchor)
+		}
 	}
 
 	var milestoneRecipients []string
@@ -857,7 +893,7 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		}
 	}
 
-	for _, view := range resp.Views {
+	for _, view := range appliedViews {
 		if view == nil {
 			continue
 		}
@@ -868,6 +904,24 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_WorkflowViewUpdated{
 				WorkflowViewUpdated: &chatv1.WorkflowViewUpdated{View: view},
+			},
+		})
+	}
+	for _, anchor := range appliedAnchors {
+		if anchor == nil {
+			continue
+		}
+		visibleTo := strings.TrimSpace(anchor.GetVisibleToUserId())
+		if visibleTo == "" {
+			continue
+		}
+		recipients := h.filterAllowedRecipients(ctx, userID, []string{visibleTo})
+		if len(recipients) == 0 {
+			continue
+		}
+		h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
+			Event: &chatv1.ChatEvent_MessageSent{
+				MessageSent: &chatv1.MessageSent{Message: anchor},
 			},
 		})
 	}

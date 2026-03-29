@@ -253,7 +253,6 @@ func validateMessageMediaURLs(msgType chatv1.MessageType, mediaURL, thumbURL, cd
 			return errors.New("location thumbnail must use the configured media CDN")
 		}
 	case chatv1.MessageType_MESSAGE_TYPE_TEXT,
-		chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR,
 		chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT,
 		chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 		if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(thumbURL) != "" {
@@ -457,8 +456,7 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		}
 	}
 
-	if msgType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR ||
-		msgType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workflow message types are server-managed"))
 	}
 
@@ -679,30 +677,18 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	return resp, nil
 }
 
-func workflowAnchorKeyForView(view *chatv1.ConversationWorkflowView) string {
-	if view == nil {
-		return ""
-	}
-	return fmt.Sprintf(
-		"workflow:%s:viewer:%s:live",
-		strings.TrimSpace(view.GetWorkflowInstanceId()),
-		strings.TrimSpace(view.GetViewerId()),
-	)
-}
-
 func (h *ChatHandler) applyWorkflowViewForViewer(
 	ctx context.Context,
 	tx pgx.Tx,
-	actorID string,
 	view *chatv1.ConversationWorkflowView,
 	participants []string,
-) (*chatv1.ConversationWorkflowView, *chatv1.Message, bool, bool, error) {
+) (*chatv1.ConversationWorkflowView, bool, error) {
 	if view == nil {
-		return nil, nil, false, false, nil
+		return nil, false, nil
 	}
 	viewerID := strings.TrimSpace(view.GetViewerId())
 	if viewerID == "" {
-		return nil, nil, false, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id is required"))
+		return nil, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id is required"))
 	}
 	validViewer := false
 	for _, participantID := range participants {
@@ -712,37 +698,17 @@ func (h *ChatHandler) applyWorkflowViewForViewer(
 		}
 	}
 	if !validViewer {
-		return nil, nil, false, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id must be a conversation participant"))
+		return nil, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id must be a conversation participant"))
 	}
 
 	storedView, viewApplied, err := h.repo.UpsertConversationWorkflowViewTx(ctx, tx, view)
 	if err != nil {
 		if errors.Is(err, repository.ErrWorkflowViewConflict) {
-			return nil, nil, false, false, connect.NewError(connect.CodeAborted, err)
+			return nil, false, connect.NewError(connect.CodeAborted, err)
 		}
-		return nil, nil, false, false, connect.NewError(connect.CodeInternal, err)
+		return nil, false, connect.NewError(connect.CodeInternal, err)
 	}
-
-	now := time.Now().UnixMilli()
-	liveAnchor := &chatv1.Message{
-		Id:                 uuid.New().String(),
-		ConversationId:     view.GetConversationId(),
-		SenderId:           actorID,
-		MessageType:        chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR,
-		GigId:              strings.TrimSpace(view.GetGigId()),
-		WorkflowInstanceId: strings.TrimSpace(view.GetWorkflowInstanceId()),
-		WorkflowVersion:    view.GetWorkflowVersion(),
-		WorkflowAnchorKey:  workflowAnchorKeyForView(view),
-		WorkflowAnchorKind: "workflow_live_view",
-		CreatedAt:          now,
-		UpdatedAt:          now,
-		VisibleToUserId:    &viewerID,
-	}
-	storedAnchor, anchorApplied, err := h.repo.EnsureWorkflowLiveAnchorMessageTx(ctx, tx, liveAnchor)
-	if err != nil {
-		return nil, nil, false, false, connect.NewError(connect.CodeInternal, err)
-	}
-	return storedView, storedAnchor, viewApplied, anchorApplied, nil
+	return storedView, viewApplied, nil
 }
 
 func (h *ChatHandler) ApplyWorkflowEvent(
@@ -799,23 +765,18 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 
 	resp := &chatv1.ApplyWorkflowEventResponse{}
 	appliedViews := make([]*chatv1.ConversationWorkflowView, 0, 2)
-	appliedAnchors := make([]*chatv1.Message, 0, 2)
 	tx, err := h.repo.BeginTx(ctx)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("begin workflow apply tx: %w", err))
 	}
 	defer tx.Rollback(ctx)
 	if posterView != nil {
-		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, tx, userID, posterView, participants)
+		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, posterView, participants)
 		if err != nil {
 			return nil, err
 		}
 		resp.Views = append(resp.Views, storedView)
-		if storedAnchor != nil {
-			resp.LiveAnchorMessages = append(resp.LiveAnchorMessages, storedAnchor)
-		}
 		resp.PosterViewApplied = viewApplied
-		resp.PosterAnchorApplied = anchorApplied
 		if viewApplied && storedView != nil {
 			appliedViews = append(appliedViews, storedView)
 		} else if storedView != nil {
@@ -825,22 +786,15 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 				Str("viewer_id", storedView.GetViewerId()).
 				Int64("workflow_version", storedView.GetWorkflowVersion()).
 				Msg("skipped workflow view realtime publish because stored view is already current")
-		}
-		if anchorApplied && storedAnchor != nil {
-			appliedAnchors = append(appliedAnchors, storedAnchor)
 		}
 	}
 	if workerView != nil {
-		storedView, storedAnchor, viewApplied, anchorApplied, err := h.applyWorkflowViewForViewer(ctx, tx, userID, workerView, participants)
+		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, workerView, participants)
 		if err != nil {
 			return nil, err
 		}
 		resp.Views = append(resp.Views, storedView)
-		if storedAnchor != nil {
-			resp.LiveAnchorMessages = append(resp.LiveAnchorMessages, storedAnchor)
-		}
 		resp.WorkerViewApplied = viewApplied
-		resp.WorkerAnchorApplied = anchorApplied
 		if viewApplied && storedView != nil {
 			appliedViews = append(appliedViews, storedView)
 		} else if storedView != nil {
@@ -850,9 +804,6 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 				Str("viewer_id", storedView.GetViewerId()).
 				Int64("workflow_version", storedView.GetWorkflowVersion()).
 				Msg("skipped workflow view realtime publish because stored view is already current")
-		}
-		if anchorApplied && storedAnchor != nil {
-			appliedAnchors = append(appliedAnchors, storedAnchor)
 		}
 	}
 
@@ -909,24 +860,6 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
 			Event: &chatv1.ChatEvent_WorkflowViewUpdated{
 				WorkflowViewUpdated: &chatv1.WorkflowViewUpdated{View: view},
-			},
-		})
-	}
-	for _, anchor := range appliedAnchors {
-		if anchor == nil {
-			continue
-		}
-		visibleTo := strings.TrimSpace(anchor.GetVisibleToUserId())
-		if visibleTo == "" {
-			continue
-		}
-		recipients := h.filterAllowedRecipients(ctx, userID, []string{visibleTo})
-		if len(recipients) == 0 {
-			continue
-		}
-		h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
-			Event: &chatv1.ChatEvent_MessageSent{
-				MessageSent: &chatv1.MessageSent{Message: anchor},
 			},
 		})
 	}

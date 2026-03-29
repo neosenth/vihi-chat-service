@@ -119,8 +119,6 @@ func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
 		return chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 	case "MESSAGE_TYPE_LOCATION":
 		return chatv1.MessageType_MESSAGE_TYPE_LOCATION
-	case "MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR":
-		return chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR
 	case "MESSAGE_TYPE_WORKFLOW_EVENT":
 		return chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT
 	default:
@@ -142,7 +140,7 @@ func messagePreviewText(content, messageTypeStr string) string {
 		return "sent a document"
 	case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
 		return "shared a location"
-	case chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR, chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT:
+	case chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT:
 		return "sent an update"
 	default:
 		return "sent a message"
@@ -178,8 +176,7 @@ func hydrateWorkflowCardSnapshot(msg *chatv1.Message, payload string) {
 	if msg == nil {
 		return
 	}
-	if msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR &&
-		msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
+	if msg.MessageType != chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
 		return
 	}
 	payload = strings.TrimSpace(payload)
@@ -193,14 +190,6 @@ func hydrateWorkflowCardSnapshot(msg *chatv1.Message, payload string) {
 	msg.WorkflowCardSnapshot = card
 	if msg.WorkflowInstanceId == "" {
 		msg.WorkflowInstanceId = strings.TrimSpace(card.GetWorkflowInstanceId())
-	}
-	if msg.WorkflowAnchorKey == "" &&
-		msg.MessageType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_LIVE_ANCHOR {
-		msg.WorkflowAnchorKey = fmt.Sprintf(
-			"workflow:%s:viewer:%s:live",
-			strings.TrimSpace(card.GetWorkflowInstanceId()),
-			strings.TrimSpace(msg.GetVisibleToUserId()),
-		)
 	}
 	if msg.WorkflowVersion == 0 {
 		msg.WorkflowVersion = card.GetVersion()
@@ -235,7 +224,7 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
             WHERE m.conversation_id = c.id
               AND m.is_deleted = false
               AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $1)
-            ORDER BY m.created_at DESC, m.id DESC
+            ORDER BY m.conversation_seq DESC, m.id DESC
             LIMIT 1
         ) lm ON TRUE
         LEFT JOIN LATERAL (
@@ -581,7 +570,7 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
             WHERE m.conversation_id = c.id
               AND m.is_deleted = false
               AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $2)
-            ORDER BY m.created_at DESC, m.id DESC
+            ORDER BY m.conversation_seq DESC, m.id DESC
             LIMIT 1
         ) lm ON TRUE
         LEFT JOIN LATERAL (
@@ -767,7 +756,7 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	if v := strings.TrimSpace(msg.GetVisibleToUserId()); v != "" {
 		visibleTo = v
 	}
-	var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind interface{}
+	var workflowInstanceID, workflowEventID, workflowEventType interface{}
 	if v := strings.TrimSpace(msg.GetWorkflowInstanceId()); v != "" {
 		workflowInstanceID = v
 	}
@@ -776,12 +765,6 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	}
 	if v := strings.TrimSpace(msg.GetWorkflowEventType()); v != "" {
 		workflowEventType = v
-	}
-	if v := strings.TrimSpace(msg.GetWorkflowAnchorKey()); v != "" {
-		workflowAnchorKey = v
-	}
-	if v := strings.TrimSpace(msg.GetWorkflowAnchorKind()); v != "" {
-		workflowAnchorKind = v
 	}
 	mediaMetadata := msg.GetMediaMetadata()
 	if mediaMetadata == nil {
@@ -792,21 +775,29 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 		return err
 	}
 
-	_, err = r.db.Exec(ctx, `
+	err = r.db.QueryRow(ctx, `
+        WITH next_seq AS (
+            UPDATE conversations
+            SET next_message_seq = next_message_seq + 1,
+                updated_at = NOW()
+            WHERE id = $2::uuid
+            RETURNING next_message_seq
+        )
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
             media_url, media_thumbnail_url, content_share_id,
             media_metadata, workflow_card_snapshot, gig_id, visible_to_user_id,
             workflow_instance_id, workflow_event_id, workflow_version,
-            workflow_event_type, workflow_anchor_key, workflow_anchor_kind,
-            created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            workflow_event_type, conversation_seq, created_at, updated_at
+        )
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, next_seq.next_message_seq, $17, $18
+        FROM next_seq
+        RETURNING conversation_seq
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
 		msg.MessageType.String(), mediaURL, mediaThumbnailURL, contentShareID,
 		mediaMetadataJSON, workflowCardJSON, gigID, visibleTo,
 		workflowInstanceID, workflowEventID, msg.GetWorkflowVersion(),
-		workflowEventType, workflowAnchorKey, workflowAnchorKind,
-		createdAt, updatedAt)
+		workflowEventType, createdAt, updatedAt).Scan(&msg.ConversationSeq)
 	return err
 }
 
@@ -816,14 +807,14 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
                m.media_url, m.media_thumbnail_url, m.content_share_id,
                m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
                m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
-               m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
+               m.workflow_event_type, m.conversation_seq,
                m.created_at, m.updated_at,
                COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
                COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
         FROM messages m
         WHERE m.conversation_id = $1 AND m.is_deleted = false
           AND (m.visible_to_user_id IS NULL OR m.visible_to_user_id = $4)
-        ORDER BY m.created_at DESC
+        ORDER BY m.conversation_seq DESC, m.id DESC
         LIMIT $2 OFFSET $3
     `
 
@@ -863,7 +854,8 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var workflowCardRaw []byte
 		var gigID sql.NullString
 		var visibleTo sql.NullString
-		var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind sql.NullString
+		var workflowInstanceID, workflowEventID, workflowEventType sql.NullString
+		var conversationSeq int64
 		var workflowVersion sql.NullInt64
 		var content sql.NullString
 
@@ -872,7 +864,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 			&mediaThumbnailUrl, &contentShareID, &mediaMetadataRaw,
 			&workflowCardRaw, &gigID, &visibleTo,
 			&workflowInstanceID, &workflowEventID, &workflowVersion,
-			&workflowEventType, &workflowAnchorKey, &workflowAnchorKind,
+			&workflowEventType, &conversationSeq,
 			&createdAt, &updatedAt, &deliveredBy, &readBy)
 		if err != nil {
 			return nil, false, err
@@ -918,12 +910,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		if workflowEventType.Valid {
 			msg.WorkflowEventType = workflowEventType.String
 		}
-		if workflowAnchorKey.Valid {
-			msg.WorkflowAnchorKey = workflowAnchorKey.String
-		}
-		if workflowAnchorKind.Valid {
-			msg.WorkflowAnchorKind = workflowAnchorKind.String
-		}
+		msg.ConversationSeq = conversationSeq
 
 		msg.MessageType = messageTypeFromString(messageTypeStr)
 
@@ -992,7 +979,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		       m.media_url, m.media_thumbnail_url, m.content_share_id,
 		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
-		       m.workflow_event_type, m.workflow_anchor_key, m.workflow_anchor_kind,
+		       m.workflow_event_type, m.conversation_seq,
 		       m.created_at, m.updated_at,
 		       COALESCE((SELECT array_agg(DISTINCT md.user_id) FROM message_deliveries md WHERE md.message_id = m.id), ARRAY[]::text[]) AS delivered_by,
 		       COALESCE((SELECT array_agg(DISTINCT mr.user_id) FROM message_reads mr WHERE mr.message_id = m.id), ARRAY[]::text[]) AS read_by
@@ -1009,7 +996,8 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var workflowCardRaw []byte
 	var gigID sql.NullString
 	var visibleTo sql.NullString
-	var workflowInstanceID, workflowEventID, workflowEventType, workflowAnchorKey, workflowAnchorKind sql.NullString
+	var workflowInstanceID, workflowEventID, workflowEventType sql.NullString
+	var conversationSeq int64
 	var workflowVersion sql.NullInt64
 	var content sql.NullString
 
@@ -1018,7 +1006,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
 		&workflowCardRaw, &gigID, &visibleTo,
 		&workflowInstanceID, &workflowEventID, &workflowVersion,
-		&workflowEventType, &workflowAnchorKey, &workflowAnchorKind,
+		&workflowEventType, &conversationSeq,
 		&createdAt, &updatedAt, &deliveredBy, &readBy); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
@@ -1058,12 +1046,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	if workflowEventType.Valid {
 		msg.WorkflowEventType = workflowEventType.String
 	}
-	if workflowAnchorKey.Valid {
-		msg.WorkflowAnchorKey = workflowAnchorKey.String
-	}
-	if workflowAnchorKind.Valid {
-		msg.WorkflowAnchorKind = workflowAnchorKind.String
-	}
+	msg.ConversationSeq = conversationSeq
 
 	msg.MessageType = messageTypeFromString(messageTypeStr)
 

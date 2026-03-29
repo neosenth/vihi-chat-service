@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     gig_id VARCHAR(255),
     direct_user_low VARCHAR(255),
     direct_user_high VARCHAR(255),
+    next_message_seq BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -64,15 +65,14 @@ CREATE TABLE IF NOT EXISTS messages (
     workflow_event_id VARCHAR(160),
     workflow_version BIGINT NOT NULL DEFAULT 0,
     workflow_event_type TEXT,
-    workflow_anchor_key VARCHAR(160),
-    workflow_anchor_kind TEXT,
+    conversation_seq BIGINT NOT NULL,
     is_deleted BOOLEAN DEFAULT false,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
-    ON messages(conversation_id, created_at DESC)
+    ON messages(conversation_id, conversation_seq DESC, id DESC)
     WHERE is_deleted = false;
 CREATE INDEX IF NOT EXISTS idx_messages_sender
     ON messages(sender_id);
@@ -92,18 +92,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_workflow_instance_id
 CREATE INDEX IF NOT EXISTS idx_messages_workflow_event_id
     ON messages(workflow_event_id)
     WHERE workflow_event_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_messages_workflow_anchor_key
-    ON messages(workflow_anchor_key)
-    WHERE workflow_anchor_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_event_shared
     ON messages(conversation_id, workflow_event_id)
     WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_event_visible
     ON messages(conversation_id, workflow_event_id, visible_to_user_id)
     WHERE workflow_event_id IS NOT NULL AND visible_to_user_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_workflow_anchor_visible
-    ON messages(conversation_id, workflow_anchor_key, visible_to_user_id)
-    WHERE workflow_anchor_key IS NOT NULL AND visible_to_user_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS message_reads (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

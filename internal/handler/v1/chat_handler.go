@@ -760,19 +760,14 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 	if posterView == nil && workerView == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("at least one workflow view is required"))
 	}
+	if posterView == nil || workerView == nil {
+		return nil, connect.NewError(
+			connect.CodeInvalidArgument,
+			errors.New("both poster_view and worker_view are required"),
+		)
+	}
 
 	baseView := posterView
-	if baseView == nil {
-		baseView = workerView
-	}
-	if posterView == nil || workerView == nil {
-		log.Warn().
-			Str("event_id", sourceEventID).
-			Str("workflow_instance_id", strings.TrimSpace(baseView.GetWorkflowInstanceId())).
-			Bool("has_poster_view", posterView != nil).
-			Bool("has_worker_view", workerView != nil).
-			Msg("workflow event missing one viewer-scoped workflow view")
-	}
 	convID := strings.TrimSpace(baseView.GetConversationId())
 	if convID == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))

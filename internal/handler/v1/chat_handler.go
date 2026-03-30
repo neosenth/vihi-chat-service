@@ -39,8 +39,6 @@ type ChatHandler struct {
 	chatPublisher *natspkg.Publisher
 }
 
-const messageStreamKeepaliveInterval = 25 * time.Second
-
 func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *natspkg.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
 	return &ChatHandler{
 		repo:          repo,
@@ -1095,27 +1093,6 @@ sendPresenceSnapshot:
 				// Stream is closing; ensure client is removed to stop further sends.
 				unregister()
 				return
-			}
-		}
-	}()
-	go func() {
-		ticker := time.NewTicker(messageStreamKeepaliveInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-presenceStop:
-				return
-			case <-ticker.C:
-				ok := queueClientEvent(client, &chatv1.ChatEvent{
-					Event: &chatv1.ChatEvent_Pong{
-						Pong: &chatv1.Pong{
-							ServerTimeMs: time.Now().UnixMilli(),
-						},
-					},
-				})
-				if !ok {
-					log.Debug().Str("user_id", userID).Msg("dropping stream keepalive: client send buffer full or closed")
-				}
 			}
 		}
 	}()

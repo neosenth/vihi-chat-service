@@ -465,6 +465,12 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		if _, err := uuid.Parse(profileShareUserID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("profile_share_user_id must be a valid UUID"))
 		}
+		if _, err := h.repo.GetUserByID(ctx, profileShareUserID); err != nil {
+			if connect.CodeOf(err) == connect.CodeNotFound {
+				return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("profile_share_user_id must reference an existing user"))
+			}
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("validate profile share target: %w", err))
+		}
 		if contentShareID != "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id is only valid for CONTENT_SHARE messages"))
 		}

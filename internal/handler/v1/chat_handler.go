@@ -252,7 +252,8 @@ func validateMessageMediaURLs(msgType chatv1.MessageType, mediaURL, thumbURL, cd
 		}
 	case chatv1.MessageType_MESSAGE_TYPE_TEXT,
 		chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT,
-		chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
+		chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE,
+		chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE:
 		if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(thumbURL) != "" {
 			return errors.New("message type does not allow media URLs")
 		}
@@ -445,12 +446,27 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 
 	// Content share: require valid content_share_id (UUID) when type is CONTENT_SHARE
 	contentShareID := strings.TrimSpace(req.Msg.GetContentShareId())
+	profileShareUserID := strings.TrimSpace(req.Msg.GetProfileShareUserId())
 	if msgType == chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE {
 		if contentShareID == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id required for CONTENT_SHARE message"))
 		}
 		if _, err := uuid.Parse(contentShareID); err != nil {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id must be a valid UUID"))
+		}
+		if profileShareUserID != "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("profile_share_user_id is only valid for PROFILE_SHARE messages"))
+		}
+	}
+	if msgType == chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE {
+		if profileShareUserID == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("profile_share_user_id required for PROFILE_SHARE message"))
+		}
+		if _, err := uuid.Parse(profileShareUserID); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("profile_share_user_id must be a valid UUID"))
+		}
+		if contentShareID != "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id is only valid for CONTENT_SHARE messages"))
 		}
 	}
 
@@ -469,17 +485,18 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 
 	now := time.Now().UnixMilli()
 	msg := &chatv1.Message{
-		Id:                uuid.New().String(),
-		ConversationId:    req.Msg.GetConversationId(),
-		SenderId:          userID,
-		Content:           content,
-		MessageType:       msgType,
-		MediaUrl:          mediaURL,
-		MediaThumbnailUrl: thumbURL,
-		MediaMetadata:     req.Msg.GetMediaMetadata(),
-		ContentShareId:    contentShareID,
-		CreatedAt:         now,
-		UpdatedAt:         now,
+		Id:                 uuid.New().String(),
+		ConversationId:     req.Msg.GetConversationId(),
+		SenderId:           userID,
+		Content:            content,
+		MessageType:        msgType,
+		MediaUrl:           mediaURL,
+		MediaThumbnailUrl:  thumbURL,
+		MediaMetadata:      req.Msg.GetMediaMetadata(),
+		ContentShareId:     contentShareID,
+		ProfileShareUserId: profileShareUserID,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 
 	// Log media message details
@@ -549,6 +566,8 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 				contentPreview = "sent a photo"
 			case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 				contentPreview = "sent a video"
+			case chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE:
+				contentPreview = "shared a profile"
 			case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
 				contentPreview = "sent a document"
 			case chatv1.MessageType_MESSAGE_TYPE_LOCATION:

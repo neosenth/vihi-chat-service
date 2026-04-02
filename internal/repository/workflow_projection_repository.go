@@ -415,7 +415,7 @@ func (r *ChatRepository) scanStoredWorkflowMessageRecord(
 	var msg chatv1.Message
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
-	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
+	var mediaURL, mediaThumbnailURL, contentShareID, profileShareUserID sql.NullString
 	var mediaMetadataRaw []byte
 	var workflowCardRaw []byte
 	var gigID sql.NullString
@@ -427,7 +427,7 @@ func (r *ChatRepository) scanStoredWorkflowMessageRecord(
 
 	if err := row.Scan(
 		&msg.Id, &msg.ConversationId, &msg.SenderId, &content, &messageTypeStr,
-		&mediaURL, &mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
+		&mediaURL, &mediaThumbnailURL, &contentShareID, &profileShareUserID, &mediaMetadataRaw,
 		&workflowCardRaw, &gigID, &visibleTo, &workflowInstanceID,
 		&workflowEventID, &workflowVersion, &workflowEventType,
 		&conversationSeq, &createdAt, &updatedAt,
@@ -450,6 +450,9 @@ func (r *ChatRepository) scanStoredWorkflowMessageRecord(
 	}
 	if contentShareID.Valid {
 		msg.ContentShareId = contentShareID.String
+	}
+	if profileShareUserID.Valid {
+		msg.ProfileShareUserId = profileShareUserID.String
 	}
 	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 	if gigID.Valid {
@@ -509,7 +512,7 @@ func (r *ChatRepository) loadStoredWorkflowEventMessageWithQuerier(
 ) (*storedWorkflowMessageRecord, error) {
 	query := `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.content_share_id,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id, m.profile_share_user_id,
 		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
 		       m.workflow_event_type, m.conversation_seq,

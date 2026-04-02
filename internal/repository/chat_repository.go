@@ -115,6 +115,8 @@ func messageTypeFromString(messageTypeStr string) chatv1.MessageType {
 		return chatv1.MessageType_MESSAGE_TYPE_VIDEO
 	case "MESSAGE_TYPE_CONTENT_SHARE":
 		return chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE
+	case "MESSAGE_TYPE_PROFILE_SHARE":
+		return chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE
 	case "MESSAGE_TYPE_DOCUMENT":
 		return chatv1.MessageType_MESSAGE_TYPE_DOCUMENT
 	case "MESSAGE_TYPE_LOCATION":
@@ -136,6 +138,8 @@ func messagePreviewText(content, messageTypeStr string) string {
 		return "sent a photo"
 	case chatv1.MessageType_MESSAGE_TYPE_VIDEO, chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE:
 		return "sent a video"
+	case chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE:
+		return "shared a profile"
 	case chatv1.MessageType_MESSAGE_TYPE_DOCUMENT:
 		return "sent a document"
 	case chatv1.MessageType_MESSAGE_TYPE_LOCATION:
@@ -728,8 +732,8 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 		updatedAt = createdAt
 	}
 
-	// Handle null media URLs and optional content_share_id
-	var mediaURL, mediaThumbnailURL, contentShareID interface{}
+	// Handle null media URLs and optional share identifiers.
+	var mediaURL, mediaThumbnailURL, contentShareID, profileShareUserID interface{}
 	if msg.MediaUrl != "" {
 		mediaURL = msg.MediaUrl
 	}
@@ -738,6 +742,9 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 	}
 	if msg.ContentShareId != "" {
 		contentShareID = msg.ContentShareId
+	}
+	if msg.ProfileShareUserId != "" {
+		profileShareUserID = msg.ProfileShareUserId
 	}
 	var workflowCardJSON, gigID interface{}
 	if msg.GetWorkflowCardSnapshot() != nil {
@@ -785,16 +792,16 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
         )
         INSERT INTO messages (
             id, conversation_id, sender_id, content, message_type,
-            media_url, media_thumbnail_url, content_share_id,
+            media_url, media_thumbnail_url, content_share_id, profile_share_user_id,
             media_metadata, workflow_card_snapshot, gig_id, visible_to_user_id,
             workflow_instance_id, workflow_event_id, workflow_version,
             workflow_event_type, conversation_seq, created_at, updated_at
         )
-        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, next_seq.next_message_seq, $17, $18
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, next_seq.next_message_seq, $18, $19
         FROM next_seq
         RETURNING conversation_seq
     `, msg.Id, msg.ConversationId, msg.SenderId, msg.Content,
-		msg.MessageType.String(), mediaURL, mediaThumbnailURL, contentShareID,
+		msg.MessageType.String(), mediaURL, mediaThumbnailURL, contentShareID, profileShareUserID,
 		mediaMetadataJSON, workflowCardJSON, gigID, visibleTo,
 		workflowInstanceID, workflowEventID, msg.GetWorkflowVersion(),
 		workflowEventType, createdAt, updatedAt).Scan(&msg.ConversationSeq)
@@ -804,7 +811,7 @@ func (r *ChatRepository) CreateMessage(ctx context.Context, msg *chatv1.Message)
 func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Message, bool, error) {
 	query := `
         SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-               m.media_url, m.media_thumbnail_url, m.content_share_id,
+               m.media_url, m.media_thumbnail_url, m.content_share_id, m.profile_share_user_id,
                m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
                m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
                m.workflow_event_type, m.conversation_seq,
@@ -849,7 +856,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		var deliveredBy, readBy []string
 		var messageTypeStr string
 		var createdAt, updatedAt time.Time
-		var mediaUrl, mediaThumbnailUrl, contentShareID sql.NullString
+		var mediaUrl, mediaThumbnailUrl, contentShareID, profileShareUserID sql.NullString
 		var mediaMetadataRaw []byte
 		var workflowCardRaw []byte
 		var gigID sql.NullString
@@ -861,7 +868,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 
 		err := rows.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 			&content, &messageTypeStr, &mediaUrl,
-			&mediaThumbnailUrl, &contentShareID, &mediaMetadataRaw,
+			&mediaThumbnailUrl, &contentShareID, &profileShareUserID, &mediaMetadataRaw,
 			&workflowCardRaw, &gigID, &visibleTo,
 			&workflowInstanceID, &workflowEventID, &workflowVersion,
 			&workflowEventType, &conversationSeq,
@@ -889,6 +896,9 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 		}
 		if contentShareID.Valid {
 			msg.ContentShareId = contentShareID.String
+		}
+		if profileShareUserID.Valid {
+			msg.ProfileShareUserId = profileShareUserID.String
 		}
 		msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 		if gigID.Valid {
@@ -976,7 +986,7 @@ func (r *ChatRepository) GetMessages(ctx context.Context, convID, viewerUserID s
 func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, messageID string) (*chatv1.Message, error) {
 	row := r.db.QueryRow(ctx, `
 		SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type,
-		       m.media_url, m.media_thumbnail_url, m.content_share_id,
+		       m.media_url, m.media_thumbnail_url, m.content_share_id, m.profile_share_user_id,
 		       m.media_metadata, m.workflow_card_snapshot, m.gig_id, m.visible_to_user_id,
 		       m.workflow_instance_id, m.workflow_event_id, m.workflow_version,
 		       m.workflow_event_type, m.conversation_seq,
@@ -991,7 +1001,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	var deliveredBy, readBy []string
 	var messageTypeStr string
 	var createdAt, updatedAt time.Time
-	var mediaURL, mediaThumbnailURL, contentShareID sql.NullString
+	var mediaURL, mediaThumbnailURL, contentShareID, profileShareUserID sql.NullString
 	var mediaMetadataRaw []byte
 	var workflowCardRaw []byte
 	var gigID sql.NullString
@@ -1003,7 +1013,7 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 
 	if err := row.Scan(&msg.Id, &msg.ConversationId, &msg.SenderId,
 		&content, &messageTypeStr, &mediaURL,
-		&mediaThumbnailURL, &contentShareID, &mediaMetadataRaw,
+		&mediaThumbnailURL, &contentShareID, &profileShareUserID, &mediaMetadataRaw,
 		&workflowCardRaw, &gigID, &visibleTo,
 		&workflowInstanceID, &workflowEventID, &workflowVersion,
 		&workflowEventType, &conversationSeq,
@@ -1025,6 +1035,9 @@ func (r *ChatRepository) GetMessageByID(ctx context.Context, conversationID, mes
 	}
 	if contentShareID.Valid {
 		msg.ContentShareId = contentShareID.String
+	}
+	if profileShareUserID.Valid {
+		msg.ProfileShareUserId = profileShareUserID.String
 	}
 	msg.MediaMetadata = decodeMediaMetadata(mediaMetadataRaw)
 	if gigID.Valid {

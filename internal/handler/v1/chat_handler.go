@@ -145,6 +145,9 @@ func (h *ChatHandler) filterAllowedRecipients(ctx context.Context, actorID strin
 	if len(unique) == 0 {
 		return nil
 	}
+	if h.repo == nil {
+		return unique
+	}
 	blockedMap, err := h.repo.GetBlockedParticipantMap(ctx, actorID, unique)
 	if err != nil {
 		log.Warn().Err(err).Str("actor_id", actorID).Msg("failed to resolve block map for realtime delivery; suppressing recipient fanout")
@@ -214,6 +217,46 @@ func queueClientEvent(client *streaming.Client, event *chatv1.ChatEvent) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func messageStreamBootstrapPong(now time.Time) *chatv1.ChatEvent {
+	return &chatv1.ChatEvent{
+		Event: &chatv1.ChatEvent_Pong{
+			Pong: &chatv1.Pong{
+				ServerTimeMs: now.UnixMilli(),
+			},
+		},
+	}
+}
+
+func messageStreamEventKind(event *chatv1.ChatEvent) string {
+	if event == nil {
+		return "unknown"
+	}
+	switch event.Event.(type) {
+	case *chatv1.ChatEvent_MessageSent:
+		return "message_sent"
+	case *chatv1.ChatEvent_MessageUpdated:
+		return "message_updated"
+	case *chatv1.ChatEvent_MessageRead:
+		return "message_read"
+	case *chatv1.ChatEvent_MessageDelivered:
+		return "message_delivered"
+	case *chatv1.ChatEvent_MessageDeliveredAck:
+		return "message_delivered_ack"
+	case *chatv1.ChatEvent_Typing:
+		return "typing"
+	case *chatv1.ChatEvent_Presence:
+		return "presence"
+	case *chatv1.ChatEvent_Ping:
+		return "ping"
+	case *chatv1.ChatEvent_Pong:
+		return "pong"
+	case *chatv1.ChatEvent_WorkflowViewUpdated:
+		return "workflow_view_updated"
+	default:
+		return "unknown"
 	}
 }
 
@@ -1076,20 +1119,22 @@ func (h *ChatHandler) MessageStream(ctx context.Context, stream *connect.BidiStr
 
 	// Broadcast user came online to contacts only when this is the first active session.
 	if !wasOnline {
-		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
-			contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
-			if len(contactIDs) == 0 {
-				goto sendPresenceSnapshot
-			}
-			h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
-				Event: &chatv1.ChatEvent_Presence{
-					Presence: &chatv1.UserPresence{
-						UserId:     userID,
-						IsOnline:   true,
-						LastSeenAt: time.Now().UnixMilli(),
+		if h.repo != nil {
+			if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil && len(contactIDs) > 0 {
+				contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
+				if len(contactIDs) == 0 {
+					goto sendPresenceSnapshot
+				}
+				h.bridge.PublishToUsers(ctx, contactIDs, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_Presence{
+						Presence: &chatv1.UserPresence{
+							UserId:     userID,
+							IsOnline:   true,
+							LastSeenAt: time.Now().UnixMilli(),
+						},
 					},
-				},
-			})
+				})
+			}
 		}
 	}
 
@@ -1105,8 +1150,10 @@ sendPresenceSnapshot:
 			h.hub.Unregister(clientID)
 		})
 	}
+	queueClientEvent(client, messageStreamBootstrapPong(time.Now()))
 	go func() {
 		defer close(done)
+		firstFrameSent := false
 		for event := range client.Send {
 			if err := stream.Send(event); err != nil {
 				log.Warn().
@@ -1118,6 +1165,16 @@ sendPresenceSnapshot:
 				// Stream is closing; ensure client is removed to stop further sends.
 				unregister()
 				return
+			}
+			if !firstFrameSent {
+				firstFrameSent = true
+				log.Info().
+					Str("user_id", userID).
+					Str("client_id", clientID).
+					Str("stream_session", streamSessionID).
+					Str("kind", messageStreamEventKind(event)).
+					Dur("connect_latency", time.Since(start).Round(time.Millisecond)).
+					Msg("MessageStream first outbound frame")
 			}
 		}
 	}()
@@ -1132,7 +1189,7 @@ sendPresenceSnapshot:
 
 		_ = h.service.ClearUserOnlineStatus(detachedCtx, userID, clientID)
 		// Broadcast offline only when all sessions across all replicas are gone.
-		if stillOnline, err := h.service.GetUserOnlineStatus(detachedCtx, userID); err == nil && !stillOnline {
+		if stillOnline, err := h.service.GetUserOnlineStatus(detachedCtx, userID); err == nil && !stillOnline && h.repo != nil {
 			if contactIDs, err := h.repo.GetConversationContactIDs(detachedCtx, userID); err == nil && len(contactIDs) > 0 {
 				contactIDs = h.filterAllowedRecipients(detachedCtx, userID, contactIDs)
 				if len(contactIDs) == 0 {
@@ -1167,25 +1224,27 @@ sendPresenceSnapshot:
 	}()
 
 	// Send a presence snapshot to the newly connected user using Redis-backed global presence.
-	if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil {
-		contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
-		for _, uid := range contactIDs {
-			if uid == "" || uid == userID {
-				continue
-			}
-			online, statusErr := h.service.GetUserOnlineStatus(ctx, uid)
-			if statusErr != nil || !online {
-				continue
-			}
-			h.hub.SendToUser(userID, &chatv1.ChatEvent{
-				Event: &chatv1.ChatEvent_Presence{
-					Presence: &chatv1.UserPresence{
-						UserId:     uid,
-						IsOnline:   true,
-						LastSeenAt: 0, // 0 prevents Flutter from showing "Last seen X" for online users
+	if h.repo != nil {
+		if contactIDs, err := h.repo.GetConversationContactIDs(ctx, userID); err == nil {
+			contactIDs = h.filterAllowedRecipients(ctx, userID, contactIDs)
+			for _, uid := range contactIDs {
+				if uid == "" || uid == userID {
+					continue
+				}
+				online, statusErr := h.service.GetUserOnlineStatus(ctx, uid)
+				if statusErr != nil || !online {
+					continue
+				}
+				h.hub.SendToUser(userID, &chatv1.ChatEvent{
+					Event: &chatv1.ChatEvent_Presence{
+						Presence: &chatv1.UserPresence{
+							UserId:     uid,
+							IsOnline:   true,
+							LastSeenAt: 0, // 0 prevents Flutter from showing "Last seen X" for online users
+						},
 					},
-				},
-			})
+				})
+			}
 		}
 	}
 

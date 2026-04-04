@@ -29,6 +29,10 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+type chatEventPublisher interface {
+	PublishChatMessage(ctx context.Context, evt natspkg.ChatMessageEvent) error
+}
+
 type ChatHandler struct {
 	chatv1connect.UnimplementedChatServiceHandler
 	repo          *repository.ChatRepository
@@ -36,10 +40,10 @@ type ChatHandler struct {
 	hub           *streaming.Hub
 	bridge        *streaming.HubBridge
 	cfg           *config.Config
-	chatPublisher *natspkg.Publisher
+	chatPublisher chatEventPublisher
 }
 
-func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher *natspkg.Publisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
+func NewChatHandler(cfg *config.Config, repo *repository.ChatRepository, svc *service.ChatService, chatPublisher chatEventPublisher, hub *streaming.Hub, bridge *streaming.HubBridge) *ChatHandler {
 	return &ChatHandler{
 		repo:          repo,
 		service:       svc,
@@ -189,6 +193,16 @@ func validateCDNURL(raw string, expectedHost string) bool {
 	return host != "" && host == expectedHost
 }
 
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func marshalWorkflowCardJSON(card *gigv1.WorkflowCard) string {
 	if card == nil {
 		return ""
@@ -201,6 +215,103 @@ func marshalWorkflowCardJSON(card *gigv1.WorkflowCard) string {
 		return ""
 	}
 	return string(payload)
+}
+
+func workflowSmartMessagePreview(card *gigv1.WorkflowCard) string {
+	if card == nil {
+		return "Gig update"
+	}
+	switch card.GetWorkflowState() {
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_HIRE:
+		return "Your quote was accepted."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_PRO_START:
+		return "You were hired."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_START_APPROVAL:
+		return "Gig start was requested."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_IN_PROGRESS:
+		return "Gig start was approved."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETION_REQUESTED:
+		return "Gig completion was requested."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETED:
+		return "Gig completion was approved."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_CLIENT,
+		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_PRO:
+		return "The gig was cancelled."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_CLIENT,
+		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_PRO:
+		return "Gig cancellation was requested."
+	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_SUPERSEDED:
+		return "This gig is no longer active."
+	default:
+		return firstNonEmpty(
+			strings.TrimSpace(card.GetBody()),
+			strings.TrimSpace(card.GetStateLabel()),
+			"Gig update",
+		)
+	}
+}
+
+func workflowSmartChatEventForRecipient(
+	sourceEventID string,
+	actorUserID string,
+	recipientID string,
+	senderDisplayName string,
+	senderUsername string,
+	senderAvatarURL string,
+	view *chatv1.ConversationWorkflowView,
+) (natspkg.ChatMessageEvent, bool) {
+	if view == nil || strings.TrimSpace(recipientID) == "" {
+		return natspkg.ChatMessageEvent{}, false
+	}
+	card := view.GetDetailCard()
+	if card == nil {
+		return natspkg.ChatMessageEvent{}, false
+	}
+	eventID := strings.TrimSpace(sourceEventID)
+	if eventID == "" {
+		eventID = fmt.Sprintf(
+			"workflow:%s:%d:%s",
+			strings.TrimSpace(view.GetWorkflowInstanceId()),
+			maxInt64(view.GetWorkflowVersion(), card.GetVersion()),
+			strings.TrimSpace(recipientID),
+		)
+	} else {
+		eventID = eventID + ":" + strings.TrimSpace(recipientID)
+	}
+	preview := workflowSmartMessagePreview(card)
+	timestamp := maxInt64(view.GetUpdatedAt(), card.GetUpdatedAt())
+	if timestamp <= 0 {
+		timestamp = time.Now().UnixMilli()
+	}
+	return natspkg.ChatMessageEvent{
+		EventID:              eventID,
+		MessageID:            eventID,
+		ConversationID:       strings.TrimSpace(view.GetConversationId()),
+		WorkflowInstanceID:   strings.TrimSpace(view.GetWorkflowInstanceId()),
+		SmartProjectionKey:   strings.TrimSpace(card.GetProjectionKey()),
+		SmartVersion:         maxInt64(view.GetWorkflowVersion(), card.GetVersion()),
+		SenderID:             strings.TrimSpace(actorUserID),
+		SenderDisplayName:    strings.TrimSpace(senderDisplayName),
+		SenderUsername:       strings.TrimSpace(senderUsername),
+		SenderAvatarURL:      strings.TrimSpace(senderAvatarURL),
+		RecipientID:          strings.TrimSpace(recipientID),
+		Content:              preview,
+		MessagePreview:       preview,
+		ThumbnailURL:         strings.TrimSpace(card.GetMediaUrl()),
+		MessageType:          "MESSAGE_TYPE_SMART",
+		SmartCard:            marshalWorkflowCardJSON(card),
+		GigID:                strings.TrimSpace(view.GetGigId()),
+		NotificationEligible: true,
+		NotificationKind:     "smart_message",
+		Timestamp:            timestamp,
+	}, true
+}
+
+func maxInt64(left int64, right int64) int64 {
+	if left >= right {
+		return left
+	}
+	return right
 }
 
 func queueClientEvent(client *streaming.Client, event *chatv1.ChatEvent) bool {
@@ -789,19 +900,19 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 	if sourceEventID == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("event_id is required"))
 	}
-	posterView := req.Msg.GetPosterView()
-	workerView := req.Msg.GetWorkerView()
-	if posterView == nil && workerView == nil {
+	clientView := req.Msg.GetClientView()
+	proView := req.Msg.GetProView()
+	if clientView == nil && proView == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("at least one workflow view is required"))
 	}
-	if posterView == nil || workerView == nil {
+	if clientView == nil || proView == nil {
 		return nil, connect.NewError(
 			connect.CodeInvalidArgument,
-			errors.New("both poster_view and worker_view are required"),
+			errors.New("both client_view and pro_view are required"),
 		)
 	}
 
-	baseView := posterView
+	baseView := clientView
 	convID := strings.TrimSpace(baseView.GetConversationId())
 	if convID == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
@@ -818,14 +929,14 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", err))
 	}
 
-	if posterView != nil {
-		if posterView.SourceEventId == "" {
-			posterView.SourceEventId = sourceEventID
+	if clientView != nil {
+		if clientView.SourceEventId == "" {
+			clientView.SourceEventId = sourceEventID
 		}
 	}
-	if workerView != nil {
-		if workerView.SourceEventId == "" {
-			workerView.SourceEventId = sourceEventID
+	if proView != nil {
+		if proView.SourceEventId == "" {
+			proView.SourceEventId = sourceEventID
 		}
 	}
 
@@ -836,13 +947,13 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("begin workflow apply tx: %w", err))
 	}
 	defer tx.Rollback(ctx)
-	if posterView != nil {
-		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, posterView, participants)
+	if clientView != nil {
+		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, clientView, participants)
 		if err != nil {
 			return nil, err
 		}
 		resp.Views = append(resp.Views, storedView)
-		resp.PosterViewApplied = viewApplied
+		resp.ClientViewApplied = viewApplied
 		if viewApplied && storedView != nil {
 			appliedViews = append(appliedViews, storedView)
 		} else if storedView != nil {
@@ -854,13 +965,13 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 				Msg("skipped workflow view realtime publish because stored view is already current")
 		}
 	}
-	if workerView != nil {
-		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, workerView, participants)
+	if proView != nil {
+		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, proView, participants)
 		if err != nil {
 			return nil, err
 		}
 		resp.Views = append(resp.Views, storedView)
-		resp.WorkerViewApplied = viewApplied
+		resp.ProViewApplied = viewApplied
 		if viewApplied && storedView != nil {
 			appliedViews = append(appliedViews, storedView)
 		} else if storedView != nil {
@@ -915,6 +1026,31 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("commit workflow apply tx: %w", err))
 	}
 
+	senderDisplayName := ""
+	senderUsername := ""
+	senderAvatarURL := ""
+	senderMetaLoaded := false
+	loadSenderMeta := func() {
+		if senderMetaLoaded || h.repo == nil {
+			return
+		}
+		senderMetaLoaded = true
+		if senderMap, lookupErr := h.repo.GetUserByID(ctx, userID); lookupErr == nil && senderMap != nil {
+			if value, ok := (*senderMap)["display_name"].(string); ok {
+				senderDisplayName = strings.TrimSpace(value)
+			}
+			if value, ok := (*senderMap)["username"].(string); ok {
+				senderUsername = strings.TrimSpace(value)
+			}
+			if value, ok := (*senderMap)["avatar_url"].(string); ok {
+				senderAvatarURL = strings.TrimSpace(value)
+			}
+		}
+		if senderDisplayName == "" {
+			senderDisplayName = senderUsername
+		}
+	}
+
 	for _, view := range appliedViews {
 		if view == nil {
 			continue
@@ -928,6 +1064,40 @@ func (h *ChatHandler) ApplyWorkflowEvent(
 				WorkflowViewUpdated: &chatv1.WorkflowViewUpdated{View: view},
 			},
 		})
+		recipientID := strings.TrimSpace(view.GetViewerId())
+		if h.chatPublisher == nil || recipientID == "" || recipientID == userID {
+			continue
+		}
+		online, presenceErr := h.repo.IsUserGloballyOnline(ctx, recipientID)
+		shouldPublish := false
+		if presenceErr != nil {
+			log.Warn().Err(presenceErr).Str("recipient_id", recipientID).Msg("Global presence check failed for workflow push; publishing (fail open)")
+			shouldPublish = true
+		} else if !online {
+			log.Info().Str("recipient_id", recipientID).Msg("Recipient globally offline; publishing workflow chat event to NATS for FCM")
+			shouldPublish = true
+		} else {
+			log.Info().Str("recipient_id", recipientID).Msg("Recipient globally online; skipping workflow NATS publish for FCM")
+		}
+		if !shouldPublish {
+			continue
+		}
+		loadSenderMeta()
+		evt, ok := workflowSmartChatEventForRecipient(
+			sourceEventID,
+			userID,
+			recipientID,
+			senderDisplayName,
+			senderUsername,
+			senderAvatarURL,
+			view,
+		)
+		if !ok {
+			continue
+		}
+		if pubErr := h.chatPublisher.PublishChatMessage(ctx, evt); pubErr != nil {
+			log.Warn().Err(pubErr).Str("recipient_id", recipientID).Msg("Failed to publish workflow chat event to NATS (FCM may not be sent)")
+		}
 	}
 	if resp.MilestoneMessageApplied && resp.MilestoneMessage != nil {
 		recipients := h.filterAllowedRecipients(ctx, userID, milestoneRecipients)

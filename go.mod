@@ -5,7 +5,7 @@ go 1.25.1
 require (
 	connectrpc.com/connect v1.19.1
 	connectrpc.com/grpcreflect v1.3.0
-	git.xsenth.com/neosenth/vihi-gen-go v0.0.134
+	git.xsenth.com/neosenth/vihi-gen-go v0.0.147
 	github.com/alicebob/miniredis/v2 v2.37.0
 	github.com/aws/aws-sdk-go-v2 v1.41.1
 	github.com/aws/aws-sdk-go-v2/config v1.32.7

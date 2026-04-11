@@ -421,11 +421,23 @@ func (h *ChatHandler) GetConversations(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
-	conversations, hasNext, err := h.repo.GetConversations(ctx, userID, req.Msg.GetPagination())
+	paginationReq := req.Msg.GetPagination()
+	if paginationReq == nil {
+		paginationReq = &commonv1.PaginationRequest{
+			Page:     1,
+			PageSize: 20,
+		}
+	}
+	conversations, hasNext, err := h.repo.GetConversations(
+		ctx,
+		userID,
+		paginationReq,
+		req.Msg.GetUnreadOnly(),
+		req.Msg.GetScope(),
+	)
 	if err != nil {
 		return nil, err
 	}
-	paginationReq := req.Msg.GetPagination()
 	paginationResp := &commonv1.PaginationResponse{
 		Page:        paginationReq.GetPage(),
 		PageSize:    paginationReq.GetPageSize(),

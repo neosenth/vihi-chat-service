@@ -200,14 +200,27 @@ func hydrateWorkflowCardSnapshot(msg *chatv1.Message, payload string) {
 	}
 }
 
-func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pagination *commonv1.PaginationRequest) ([]*chatv1.Conversation, bool, error) {
-	query := `
+func (r *ChatRepository) GetConversations(
+	ctx context.Context,
+	userID string,
+	pagination *commonv1.PaginationRequest,
+	unreadOnly bool,
+	scope chatv1.ConversationListScope,
+) ([]*chatv1.Conversation, bool, error) {
+	scope = normalizeConversationListScope(scope)
+	query := fmt.Sprintf(`
         SELECT c.id, c.type, c.created_at, c.updated_at, c.gig_id,
                COALESCE(cp_data.participants, '[]'::json) AS participants,
                lm.content AS last_message_content,
                lm.message_type AS last_message_type,
                lm.created_at AS last_message_time,
-               COALESCE(unread_data.unread_count, 0) AS unread_count
+               COALESCE(unread_data.unread_count, 0) AS unread_count,
+               COALESCE(workflow_data.live_workflow_count, 0) AS live_workflow_count,
+               COALESCE(workflow_data.ongoing_workflow_count, 0) AS ongoing_workflow_count,
+               COALESCE(workflow_data.attention_workflow_count, 0) AS attention_workflow_count,
+               workflow_data.top_workflow_state,
+               workflow_data.top_requires_attention,
+               workflow_data.top_updated_at
         FROM conversations c
         INNER JOIN conversation_participants cp_me
                 ON c.id = cp_me.conversation_id AND cp_me.user_id = $1
@@ -241,9 +254,12 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
               AND (m2.visible_to_user_id IS NULL OR m2.visible_to_user_id = $1)
               AND mr.message_id IS NULL
         ) unread_data ON TRUE
+%s
+        WHERE ($4::boolean = false OR COALESCE(unread_data.unread_count, 0) > 0)
+          AND ($5::int <> %d OR COALESCE(workflow_data.live_workflow_count, 0) > 0)
         ORDER BY c.updated_at DESC
         LIMIT $2 OFFSET $3
-    `
+    `, conversationWorkflowSummaryLateral("$1"), conversationListScopeGigs)
 
 	if pagination == nil {
 		pagination = &commonv1.PaginationRequest{Page: 1, PageSize: 20}
@@ -262,7 +278,15 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		offset = 0
 	}
 	queryLimit := limit + 1 // fetch one extra to determine HasNext
-	rows, err := r.db.Query(ctx, query, userID, queryLimit, offset)
+	rows, err := r.db.Query(
+		ctx,
+		query,
+		userID,
+		queryLimit,
+		offset,
+		unreadOnly,
+		int32(scope),
+	)
 	if err != nil {
 		return nil, false, err
 	}
@@ -282,14 +306,22 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		var lastMsgContent sql.NullString
 		var lastMsgType sql.NullString
 		var unreadCount int32
+		var liveWorkflowCount int32
+		var ongoingWorkflowCount int32
+		var attentionWorkflowCount int32
 		var typeStr string
 		var gigIDNull sql.NullString
+		var topWorkflowState sql.NullString
+		var topWorkflowUpdatedAt sql.NullTime
 		var createdAt, updatedAt time.Time
 		var lastMsgTime sql.NullTime
+		var topRequiresAttention bool
 
 		err := rows.Scan(
 			&conv.Id, &typeStr, &createdAt, &updatedAt, &gigIDNull,
 			&participantsJSON, &lastMsgContent, &lastMsgType, &lastMsgTime, &unreadCount,
+			&liveWorkflowCount, &ongoingWorkflowCount, &attentionWorkflowCount,
+			&topWorkflowState, &topRequiresAttention, &topWorkflowUpdatedAt,
 		)
 
 		if err != nil {
@@ -314,6 +346,14 @@ func (r *ChatRepository) GetConversations(ctx context.Context, userID string, pa
 		}
 
 		conv.UnreadCount = int32(unreadCount)
+		conv.WorkflowSummary = hydrateConversationWorkflowSummary(
+			liveWorkflowCount,
+			ongoingWorkflowCount,
+			attentionWorkflowCount,
+			topWorkflowState,
+			topRequiresAttention,
+			topWorkflowUpdatedAt,
+		)
 
 		// Set last message preview if available.
 		if lastMsgContent.Valid || lastMsgType.Valid {
@@ -543,20 +583,32 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	var participantsJSON []byte
 	var typeStr string
 	var gigIDNull sql.NullString
+	var topWorkflowState sql.NullString
 	var createdAt, updatedAt time.Time
 
 	var lastMsgContent sql.NullString
 	var lastMsgType sql.NullString
 	var lastMsgTime sql.NullTime
 	var unreadCount int32
+	var liveWorkflowCount int32
+	var ongoingWorkflowCount int32
+	var attentionWorkflowCount int32
+	var topWorkflowUpdatedAt sql.NullTime
+	var topRequiresAttention bool
 
-	err := r.db.QueryRow(ctx, `
+	err := r.db.QueryRow(ctx, fmt.Sprintf(`
         SELECT c.id, c.type, c.created_at, c.updated_at, c.gig_id,
                COALESCE(cp_data.participants, '[]'::json) AS participants,
                lm.content AS last_message_content,
                lm.message_type AS last_message_type,
                lm.created_at AS last_message_time,
-               COALESCE(unread_data.unread_count, 0) AS unread_count
+               COALESCE(unread_data.unread_count, 0) AS unread_count,
+               COALESCE(workflow_data.live_workflow_count, 0) AS live_workflow_count,
+               COALESCE(workflow_data.ongoing_workflow_count, 0) AS ongoing_workflow_count,
+               COALESCE(workflow_data.attention_workflow_count, 0) AS attention_workflow_count,
+               workflow_data.top_workflow_state,
+               workflow_data.top_requires_attention,
+               workflow_data.top_updated_at
         FROM conversations c
         INNER JOIN conversation_participants cp_me
                 ON c.id = cp_me.conversation_id AND cp_me.user_id = $2
@@ -587,10 +639,13 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
               AND (m2.visible_to_user_id IS NULL OR m2.visible_to_user_id = $2)
               AND mr.message_id IS NULL
         ) unread_data ON TRUE
+%s
         WHERE c.id = $1
-    `, convID, currentUserID).Scan(
+    `, conversationWorkflowSummaryLateral("$2")), convID, currentUserID).Scan(
 		&conv.Id, &typeStr, &createdAt, &updatedAt, &gigIDNull, &participantsJSON,
 		&lastMsgContent, &lastMsgType, &lastMsgTime, &unreadCount,
+		&liveWorkflowCount, &ongoingWorkflowCount, &attentionWorkflowCount,
+		&topWorkflowState, &topRequiresAttention, &topWorkflowUpdatedAt,
 	)
 
 	if err != nil {
@@ -601,6 +656,14 @@ func (r *ChatRepository) getConversationByID(ctx context.Context, convID string,
 	conv.CreatedAt = createdAt.UnixMilli()
 	conv.UpdatedAt = updatedAt.UnixMilli()
 	conv.UnreadCount = unreadCount
+	conv.WorkflowSummary = hydrateConversationWorkflowSummary(
+		liveWorkflowCount,
+		ongoingWorkflowCount,
+		attentionWorkflowCount,
+		topWorkflowState,
+		topRequiresAttention,
+		topWorkflowUpdatedAt,
+	)
 
 	// Populate last message if available.
 	if lastMsgContent.Valid || lastMsgType.Valid {

@@ -37,7 +37,6 @@ type UserInfo struct {
 	LastName  string
 	AvatarURL string
 	Bio       string
-	Verified  bool
 }
 
 type PresenceInfo struct {
@@ -202,8 +201,8 @@ func (c *UserClient) SearchUsers(ctx context.Context, query string, limit, offse
 	return results, total, nil
 }
 
-// toUserInfo converts a proto User to UserInfo
-func (c *UserClient) toUserInfo(user *userv1.User) *UserInfo {
+// toUserInfo converts a proto InternalUser to UserInfo.
+func (c *UserClient) toUserInfo(user *userv1.InternalUser) *UserInfo {
 	if user == nil {
 		return nil
 	}
@@ -214,7 +213,6 @@ func (c *UserClient) toUserInfo(user *userv1.User) *UserInfo {
 		FirstName: user.FirstName,
 		LastName:  user.LastName,
 		Bio:       user.Bio,
-		Verified:  user.Verified,
 	}
 
 	if user.AvatarUrl != "" {

@@ -19,5 +19,4 @@ type UserSummary struct {
 	Username    string
 	DisplayName string
 	AvatarURL   string
-	IsVerified  bool
 }

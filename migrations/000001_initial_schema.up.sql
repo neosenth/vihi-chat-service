@@ -4,7 +4,7 @@ BEGIN
         CREATE EXTENSION IF NOT EXISTS pgcrypto;
     ELSE
         IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
-             RAISE NOTICE 'Extension "pgcrypto" not found and user % does not have permissions to create it.', current_user;
+             RAISE EXCEPTION 'Extension "pgcrypto" is required before running chat init schema as user %.', current_user;
         END IF;
     END IF;
 END $$;
@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS messages (
     media_thumbnail_url TEXT,
     media_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     content_share_id VARCHAR(255),
+    profile_share_user_id VARCHAR(255),
     reply_to_id UUID REFERENCES messages(id) ON DELETE SET NULL,
     location_data JSONB,
     file_data JSONB,
@@ -76,6 +77,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation
     WHERE is_deleted = false;
 CREATE INDEX IF NOT EXISTS idx_messages_sender
     ON messages(sender_id);
+CREATE INDEX IF NOT EXISTS idx_messages_profile_share_user_id
+    ON messages(profile_share_user_id)
+    WHERE profile_share_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_reply_to_id
+    ON messages(reply_to_id)
+    WHERE reply_to_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_location_data
     ON messages USING GIN (location_data);
 CREATE INDEX IF NOT EXISTS idx_messages_file_data
@@ -110,3 +117,37 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_message_reads_unique
     ON message_reads(message_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_message_reads_message_id
     ON message_reads(message_id);
+
+CREATE TABLE IF NOT EXISTS conversation_workflow_views (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    workflow_instance_id UUID NOT NULL,
+    gig_id VARCHAR(255) NOT NULL,
+    quote_id VARCHAR(255),
+    viewer_id VARCHAR(255) NOT NULL,
+    workflow_version BIGINT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    ribbon_item JSONB NOT NULL,
+    detail_card JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (conversation_id, workflow_instance_id, viewer_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversation_workflow_views_conversation
+    ON conversation_workflow_views(conversation_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_workflow_views_viewer
+    ON conversation_workflow_views(viewer_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_workflow_views_workflow
+    ON conversation_workflow_views(workflow_instance_id, viewer_id);
+
+CREATE TABLE IF NOT EXISTS message_deliveries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id VARCHAR(255) NOT NULL,
+    delivered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (message_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_deliveries_message_id
+    ON message_deliveries(message_id);

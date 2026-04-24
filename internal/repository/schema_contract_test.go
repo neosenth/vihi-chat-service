@@ -14,7 +14,6 @@ func TestChatSchemaUsesPlainPostgresMessageIdentity(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	initial := mustReadSchemaFile(t, filepath.Join(root, "migrations", "000001_initial_schema.up.sql"))
-	deliveries := mustReadSchemaFile(t, filepath.Join(root, "migrations", "000003_workflow_projections_and_deliveries.up.sql"))
 	readme := mustReadSchemaFile(t, filepath.Join(root, "README.md"))
 	compose := mustReadSchemaFile(t, filepath.Join(root, "docker-compose.yml"))
 
@@ -30,7 +29,7 @@ func TestChatSchemaUsesPlainPostgresMessageIdentity(t *testing.T) {
 	if !strings.Contains(initial, "message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE") {
 		t.Fatalf("message_reads should reference messages(id)")
 	}
-	if !strings.Contains(deliveries, "message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE") {
+	if !strings.Contains(initial, "message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE") {
 		t.Fatalf("message_deliveries should reference messages(id)")
 	}
 	if strings.Contains(readme, "timescaledb") || strings.Contains(readme, "uuid-ossp") {

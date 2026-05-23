@@ -1543,3 +1543,86 @@ func (r *ChatRepository) Close() {
 func (r *ChatRepository) Ping(ctx context.Context) error {
 	return r.db.Ping(ctx)
 }
+
+func (r *ChatRepository) PurgeAccountDeletionData(ctx context.Context, userID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `SELECT conversation_id FROM conversation_participants WHERE user_id = $1`, userID)
+	if err != nil {
+		return err
+	}
+	affectedConversations := make([]string, 0)
+	for rows.Next() {
+		var conversationID string
+		if err := rows.Scan(&conversationID); err != nil {
+			rows.Close()
+			return err
+		}
+		affectedConversations = append(affectedConversations, conversationID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	statements := []string{
+		`DELETE FROM message_reads WHERE user_id = $1`,
+		`DELETE FROM message_deliveries WHERE user_id = $1`,
+		`DELETE FROM conversation_workflow_views WHERE viewer_id = $1`,
+		`DELETE FROM conversation_participants WHERE user_id = $1`,
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(ctx, stmt, userID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE messages
+		SET content = NULL,
+		    media_url = NULL,
+		    media_thumbnail_url = NULL,
+		    media_metadata = '{}'::jsonb,
+		    content_share_id = NULL,
+		    profile_share_user_id = NULL,
+		    location_data = NULL,
+		    file_data = NULL,
+		    workflow_card_snapshot = NULL,
+		    visible_to_user_id = NULL,
+		    is_deleted = TRUE,
+		    updated_at = NOW()
+		WHERE sender_id = $1
+	`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE messages
+		SET profile_share_user_id = NULL,
+		    visible_to_user_id = CASE WHEN visible_to_user_id = $1 THEN NULL ELSE visible_to_user_id END,
+		    updated_at = NOW()
+		WHERE profile_share_user_id = $1 OR visible_to_user_id = $1
+	`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM conversations c
+		WHERE c.type = 'direct'
+		  AND c.id::text = ANY($1)
+		  AND (
+		    SELECT COUNT(*)
+		    FROM conversation_participants cp
+		    WHERE cp.conversation_id = c.id
+		  ) < 2
+	`, affectedConversations); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

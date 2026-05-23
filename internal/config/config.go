@@ -27,6 +27,7 @@ type NATSConfig struct {
 	Servers           []string
 	AuthToken         string
 	SubjectChatEvents string
+	SubjectUserEvents string
 }
 
 // ServerConfig holds server-related configuration
@@ -140,6 +141,7 @@ func Load() (*Config, error) {
 			Servers:           getEnvSlice("NATS_SERVERS", []string{"nats://localhost:4222"}),
 			AuthToken:         getEnv("NATS_AUTH_TOKEN", ""),
 			SubjectChatEvents: getEnv("NATS_SUBJECT_CHAT_EVENTS", "vihi.chat.events.v1"),
+			SubjectUserEvents: getEnv("NATS_SUBJECT_USER_EVENTS", "vihi.user.events.v1"),
 		},
 		Service: ServiceConfig{
 			MaxMediaSize:    getEnvInt64("MAX_MEDIA_SIZE", 100*1024*1024), // 100MB

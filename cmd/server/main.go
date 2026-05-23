@@ -19,6 +19,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"git.xsenth.com/neosenth/vihi-chat-service/internal/accountdeletion"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/client"
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
 	handler "git.xsenth.com/neosenth/vihi-chat-service/internal/handler/v1"
@@ -149,6 +150,15 @@ func main() {
 	// Initialize handler
 	chatHandler := handler.NewChatHandler(cfg, repo, chatService, chatPublisher, hub, hubBridge)
 	internalChatHandler := handler.NewInternalChatHandler(chatHandler)
+	deletionWorkerCtx, deletionWorkerCancel := context.WithCancel(context.Background())
+	defer deletionWorkerCancel()
+	deletionWorker := accountdeletion.NewWorker(repo, cfg.NATS.Servers, cfg.NATS.AuthToken, cfg.NATS.SubjectUserEvents)
+	if err := deletionWorker.Start(deletionWorkerCtx); err != nil {
+		logger.Warn("Account deletion worker disabled", "error", err)
+	} else {
+		defer deletionWorker.Stop()
+		logger.Info("Account deletion worker started")
+	}
 
 	// Create interceptors
 	interceptors := connect.WithInterceptors(

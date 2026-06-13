@@ -1,11 +1,9 @@
-connectrpc.com/connect v1.19.1 h1:R5M57z05+90EfEvCY1b7hBxDVOUl45PrtXtAV2fOC14=
-connectrpc.com/connect v1.19.1/go.mod h1:tN20fjdGlewnSFeZxLKb0xwIZ6ozc3OQs2hTXy4du9w=
+connectrpc.com/connect v1.20.0 h1:6TNDAB+WeNd2uolWNlYczB5E0KNNaVMNUEx8JEUsPmQ=
+connectrpc.com/connect v1.20.0/go.mod h1:A2ygJrukXwWy32vkCAAHNVguZrqZ+jeZ9rGRnGR4dN4=
 connectrpc.com/grpcreflect v1.3.0 h1:Y4V+ACf8/vOb1XOc251Qun7jMB75gCUNw6llvB9csXc=
 connectrpc.com/grpcreflect v1.3.0/go.mod h1:nfloOtCS8VUQOQ1+GTdFzVg2CJo4ZGaat8JIovCtDYs=
-git.xsenth.com/neosenth/vihi-gen-go v0.0.147 h1:bvsV/YJRiGvpy3jenYevf0aYLe+TYaG6OzTl2BaEiXM=
-git.xsenth.com/neosenth/vihi-gen-go v0.0.147/go.mod h1:4pjmOUEkjBepCcMP1VXocq4RENDGK+e8konrxcsS7QE=
-git.xsenth.com/neosenth/vihi-gen-go v0.0.150 h1:wXkaQIVDoFLC0YoZOCEL8R+j7bGEcc54ewjvE3FaQcU=
-git.xsenth.com/neosenth/vihi-gen-go v0.0.150/go.mod h1:4pjmOUEkjBepCcMP1VXocq4RENDGK+e8konrxcsS7QE=
+git.xsenth.com/neosenth/vihi-gen-go v0.0.174 h1:U9DBVhAEYnGGzx600Fm/IVvhejlUG+akAEMDnKpvk0c=
+git.xsenth.com/neosenth/vihi-gen-go v0.0.174/go.mod h1:Tv+UubQXcT2nXmIVq/Xo7QwLOTJq45eNUyTz5MRcyfc=
 github.com/alicebob/miniredis/v2 v2.37.0 h1:RheObYW32G1aiJIj81XVt78ZHJpHonHLHW7OLIshq68=
 github.com/alicebob/miniredis/v2 v2.37.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
 github.com/aws/aws-sdk-go-v2 v1.41.1 h1:ABlyEARCDLN034NhxlRUSZr4l71mh+T5KAeGh6cerhU=

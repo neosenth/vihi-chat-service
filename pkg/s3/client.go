@@ -310,6 +310,8 @@ func getExtension(filename, contentType string) string {
 		return ".mp4"
 	case strings.HasPrefix(contentType, "video/quicktime"):
 		return ".mov"
+	case strings.HasPrefix(contentType, "video/webm"):
+		return ".webm"
 	case strings.HasPrefix(contentType, "audio/mpeg"):
 		return ".mp3"
 	case strings.HasPrefix(contentType, "audio/wav"):

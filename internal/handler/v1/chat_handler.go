@@ -227,21 +227,21 @@ func workflowSmartMessagePreview(card *gigv1.WorkflowCard) string {
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_PRO_START:
 		return "You were hired."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_START_APPROVAL:
-		return "Gig start was requested."
+		return "Start requested."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_IN_PROGRESS:
-		return "Gig start was approved."
+		return "Work in progress."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETION_REQUESTED:
-		return "Gig completion was requested."
+		return "Work finished."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETED:
-		return "Gig completion was approved."
+		return "Gig completed."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_CLIENT,
 		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_PRO:
 		return "The gig was cancelled."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_CLIENT,
 		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_PRO:
-		return "Gig cancellation was requested."
+		return "Cancellation requested."
 	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_SUPERSEDED:
-		return "This gig is no longer active."
+		return "Position filled."
 	default:
 		return firstNonEmpty(
 			strings.TrimSpace(card.GetBody()),

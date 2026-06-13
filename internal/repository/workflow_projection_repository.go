@@ -61,7 +61,7 @@ func hydrateWorkflowRibbonItem(payload string) *gigv1.WorkflowRibbonItem {
 		return nil
 	}
 	item := &gigv1.WorkflowRibbonItem{}
-	if err := protojson.Unmarshal([]byte(payload), item); err != nil {
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(payload), item); err != nil {
 		return nil
 	}
 	return item
@@ -73,7 +73,7 @@ func hydrateWorkflowCard(payload string) *gigv1.WorkflowCard {
 		return nil
 	}
 	card := &gigv1.WorkflowCard{}
-	if err := protojson.Unmarshal([]byte(payload), card); err != nil {
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(payload), card); err != nil {
 		return nil
 	}
 	return card

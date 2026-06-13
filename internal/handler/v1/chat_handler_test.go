@@ -253,7 +253,7 @@ func TestWorkflowSmartChatEventForRecipientBuildsPushReadyEvent(t *testing.T) {
 	if !event.NotificationEligible || event.NotificationKind != "smart_message" {
 		t.Fatalf("expected smart-message notification metadata, got eligible=%t kind=%q", event.NotificationEligible, event.NotificationKind)
 	}
-	if event.MessagePreview != "Gig completion was requested." {
+	if event.MessagePreview != "Work finished." {
 		t.Fatalf("unexpected preview: %q", event.MessagePreview)
 	}
 	if event.SmartCard == "" {

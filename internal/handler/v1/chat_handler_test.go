@@ -17,44 +17,9 @@ import (
 	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
-	gigv1 "git.xsenth.com/neosenth/vihi-gen-go/gig/v1"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
-
-func TestApplyWorkflowEventRequiresBothViewerScopedViews(t *testing.T) {
-	t.Parallel()
-
-	handler := &ChatHandler{}
-	ctx := context.WithValue(
-		context.Background(),
-		middleware.UserIDContextKey{},
-		uuid.New().String(),
-	)
-	req := connect.NewRequest(&chatv1.ApplyWorkflowEventRequest{
-		EventId: "evt-1",
-		ClientView: &chatv1.ConversationWorkflowView{
-			ConversationId:     uuid.New().String(),
-			WorkflowInstanceId: uuid.New().String(),
-			ViewerId:           uuid.New().String(),
-			WorkflowVersion:    2,
-		},
-	})
-
-	_, err := handler.ApplyWorkflowEvent(ctx, req)
-	if err == nil {
-		t.Fatal("expected invalid argument error when pro view is missing")
-	}
-
-	var connectErr *connect.Error
-	if !errors.As(err, &connectErr) {
-		t.Fatalf("expected connect.Error, got %T", err)
-	}
-	if connectErr.Code() != connect.CodeInvalidArgument {
-		t.Fatalf("expected invalid argument error, got %v", connectErr.Code())
-	}
-}
 
 func TestMessageStreamBootstrapsIdleStreamAndStaysOpen(t *testing.T) {
 	t.Parallel()
@@ -211,52 +176,3 @@ func TestMessageStreamBootstrapsIdleStreamAndStaysOpen(t *testing.T) {
 	}
 }
 
-func TestWorkflowSmartChatEventForRecipientBuildsPushReadyEvent(t *testing.T) {
-	t.Parallel()
-
-	recipientID := uuid.NewString()
-	view := &chatv1.ConversationWorkflowView{
-		ConversationId:     uuid.NewString(),
-		WorkflowInstanceId: uuid.NewString(),
-		GigId:              uuid.NewString(),
-		WorkflowVersion:    7,
-		UpdatedAt:          1710000000000,
-		DetailCard: &gigv1.WorkflowCard{
-			WorkflowInstanceId: uuid.NewString(),
-			ProjectionKey:      "workflow:wf-1:viewer:user:active",
-			WorkflowState:      gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETION_REQUESTED,
-			StateLabel:         "Completion Requested",
-			MediaUrl:           "https://cdn.example.com/workflow.png",
-			Version:            7,
-			UpdatedAt:          1710000000000,
-		},
-	}
-
-	event, ok := workflowSmartChatEventForRecipient(
-		"evt-42",
-		uuid.NewString(),
-		recipientID,
-		"Aman Kapoor",
-		"aman",
-		"https://cdn.example.com/aman.png",
-		view,
-	)
-	if !ok {
-		t.Fatal("expected workflow smart chat event to be created")
-	}
-	if event.EventID != "evt-42:"+recipientID {
-		t.Fatalf("unexpected event id: %q", event.EventID)
-	}
-	if event.MessageType != "MESSAGE_TYPE_SMART" {
-		t.Fatalf("unexpected message type: %q", event.MessageType)
-	}
-	if !event.NotificationEligible || event.NotificationKind != "smart_message" {
-		t.Fatalf("expected smart-message notification metadata, got eligible=%t kind=%q", event.NotificationEligible, event.NotificationKind)
-	}
-	if event.MessagePreview != "Work finished." {
-		t.Fatalf("unexpected preview: %q", event.MessagePreview)
-	}
-	if event.SmartCard == "" {
-		t.Fatal("expected smart card snapshot payload")
-	}
-}

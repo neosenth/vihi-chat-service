@@ -17,12 +17,9 @@ import (
 const (
 	InternalGetOrCreateConversationProcedure = "/chat.v1.InternalChatService/GetOrCreateConversationInternal"
 	InternalSendMessageProcedure             = "/chat.v1.InternalChatService/SendMessageInternal"
-	InternalApplyWorkflowEventProcedure      = "/chat.v1.InternalChatService/ApplyWorkflowEventInternal"
 
 	HeaderActingUserID = "X-Acting-User-ID"
 	HeaderTargetUserID = "X-Target-User-ID"
-
-	allowedWorkflowCallerService = "gig-service"
 )
 
 var _ chatv1connect.InternalChatServiceHandler = (*InternalChatHandler)(nil)
@@ -77,30 +74,4 @@ func (h *InternalChatHandler) SendMessageInternal(
 
 	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
 	return h.chatHandler.SendMessage(ctx, req)
-}
-
-func (h *InternalChatHandler) ApplyWorkflowEventInternal(
-	ctx context.Context,
-	req *connect.Request[chatv1.ApplyWorkflowEventRequest],
-) (*connect.Response[chatv1.ApplyWorkflowEventResponse], error) {
-	caller := strings.TrimSpace(req.Header().Get(middleware.HeaderServiceName))
-	if caller != allowedWorkflowCallerService {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("only gig-service may apply workflow events"))
-	}
-	actingUserID := strings.TrimSpace(req.Header().Get(HeaderActingUserID))
-	if actingUserID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID is required"))
-	}
-	if _, err := uuid.Parse(actingUserID); err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Acting-User-ID must be a valid UUID"))
-	}
-	targetUserID := strings.TrimSpace(req.Header().Get(HeaderTargetUserID))
-	if targetUserID != "" {
-		if _, err := uuid.Parse(targetUserID); err != nil {
-			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("X-Target-User-ID must be a valid UUID"))
-		}
-	}
-
-	ctx = context.WithValue(ctx, middleware.UserIDContextKey{}, actingUserID)
-	return h.chatHandler.ApplyWorkflowEvent(ctx, req)
 }

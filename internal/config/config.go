@@ -151,7 +151,6 @@ func Load() (*Config, error) {
 			InternalEndpoints: map[string]bool{
 				"/chat.v1.InternalChatService/GetOrCreateConversationInternal": true,
 				"/chat.v1.InternalChatService/SendMessageInternal":             true,
-				"/chat.v1.InternalChatService/ApplyWorkflowEventInternal":      true,
 			},
 			MediaAuthSecret: getEnv("MEDIA_CDN_AUTH_SECRET", ""),
 			MediaCDNDomain:  getEnv("MEDIA_CDN_DOMAIN", ""),

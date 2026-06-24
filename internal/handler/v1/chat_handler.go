@@ -20,13 +20,10 @@ import (
 	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
 	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
-	gigv1 "git.xsenth.com/neosenth/vihi-gen-go/gig/v1"
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog/log"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type chatEventPublisher interface {
@@ -203,109 +200,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func marshalWorkflowCardJSON(card *gigv1.WorkflowCard) string {
-	if card == nil {
-		return ""
-	}
-	payload, err := protojson.MarshalOptions{
-		UseProtoNames:   true,
-		EmitUnpopulated: true,
-	}.Marshal(card)
-	if err != nil {
-		return ""
-	}
-	return string(payload)
-}
-
-func workflowSmartMessagePreview(card *gigv1.WorkflowCard) string {
-	if card == nil {
-		return "Gig update"
-	}
-	switch card.GetWorkflowState() {
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_HIRE:
-		return "Your quote was accepted."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_PRO_START:
-		return "You were hired."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_AWAITING_START_APPROVAL:
-		return "Start requested."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_IN_PROGRESS:
-		return "Work in progress."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETION_REQUESTED:
-		return "Work finished."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_COMPLETED:
-		return "Gig completed."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_CLIENT,
-		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLED_BY_PRO:
-		return "The gig was cancelled."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_CLIENT,
-		gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_CANCELLATION_REQUESTED_BY_PRO:
-		return "Cancellation requested."
-	case gigv1.GigWorkflowState_GIG_WORKFLOW_STATE_SUPERSEDED:
-		return "Position filled."
-	default:
-		return firstNonEmpty(
-			strings.TrimSpace(card.GetBody()),
-			strings.TrimSpace(card.GetStateLabel()),
-			"Gig update",
-		)
-	}
-}
-
-func workflowSmartChatEventForRecipient(
-	sourceEventID string,
-	actorUserID string,
-	recipientID string,
-	senderDisplayName string,
-	senderUsername string,
-	senderAvatarURL string,
-	view *chatv1.ConversationWorkflowView,
-) (natspkg.ChatMessageEvent, bool) {
-	if view == nil || strings.TrimSpace(recipientID) == "" {
-		return natspkg.ChatMessageEvent{}, false
-	}
-	card := view.GetDetailCard()
-	if card == nil {
-		return natspkg.ChatMessageEvent{}, false
-	}
-	eventID := strings.TrimSpace(sourceEventID)
-	if eventID == "" {
-		eventID = fmt.Sprintf(
-			"workflow:%s:%d:%s",
-			strings.TrimSpace(view.GetWorkflowInstanceId()),
-			maxInt64(view.GetWorkflowVersion(), card.GetVersion()),
-			strings.TrimSpace(recipientID),
-		)
-	} else {
-		eventID = eventID + ":" + strings.TrimSpace(recipientID)
-	}
-	preview := workflowSmartMessagePreview(card)
-	timestamp := maxInt64(view.GetUpdatedAt(), card.GetUpdatedAt())
-	if timestamp <= 0 {
-		timestamp = time.Now().UnixMilli()
-	}
-	return natspkg.ChatMessageEvent{
-		EventID:              eventID,
-		MessageID:            eventID,
-		ConversationID:       strings.TrimSpace(view.GetConversationId()),
-		WorkflowInstanceID:   strings.TrimSpace(view.GetWorkflowInstanceId()),
-		SmartProjectionKey:   strings.TrimSpace(card.GetProjectionKey()),
-		SmartVersion:         maxInt64(view.GetWorkflowVersion(), card.GetVersion()),
-		SenderID:             strings.TrimSpace(actorUserID),
-		SenderDisplayName:    strings.TrimSpace(senderDisplayName),
-		SenderUsername:       strings.TrimSpace(senderUsername),
-		SenderAvatarURL:      strings.TrimSpace(senderAvatarURL),
-		RecipientID:          strings.TrimSpace(recipientID),
-		Content:              preview,
-		MessagePreview:       preview,
-		ThumbnailURL:         strings.TrimSpace(card.GetMediaUrl()),
-		MessageType:          "MESSAGE_TYPE_SMART",
-		SmartCard:            marshalWorkflowCardJSON(card),
-		GigID:                strings.TrimSpace(view.GetGigId()),
-		NotificationEligible: true,
-		NotificationKind:     "smart_message",
-		Timestamp:            timestamp,
-	}, true
-}
 
 func maxInt64(left int64, right int64) int64 {
 	if left >= right {
@@ -364,8 +258,6 @@ func messageStreamEventKind(event *chatv1.ChatEvent) string {
 		return "ping"
 	case *chatv1.ChatEvent_Pong:
 		return "pong"
-	case *chatv1.ChatEvent_WorkflowViewUpdated:
-		return "workflow_view_updated"
 	default:
 		return "unknown"
 	}
@@ -405,7 +297,6 @@ func validateMessageMediaURLs(msgType chatv1.MessageType, mediaURL, thumbURL, cd
 			return errors.New("location thumbnail must use the configured media CDN")
 		}
 	case chatv1.MessageType_MESSAGE_TYPE_TEXT,
-		chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT,
 		chatv1.MessageType_MESSAGE_TYPE_CONTENT_SHARE,
 		chatv1.MessageType_MESSAGE_TYPE_PROFILE_SHARE:
 		if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(thumbURL) != "" {
@@ -487,34 +378,6 @@ func (h *ChatHandler) GetConversation(ctx context.Context, req *connect.Request[
 	}), nil
 }
 
-func (h *ChatHandler) GetConversationWorkflowViews(
-	ctx context.Context,
-	req *connect.Request[chatv1.GetConversationWorkflowViewsRequest],
-) (*connect.Response[chatv1.GetConversationWorkflowViewsResponse], error) {
-	userID, err := userIDFromContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	convID := strings.TrimSpace(req.Msg.GetConversationId())
-	if convID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
-	}
-	ok, err := h.repo.IsParticipant(ctx, convID, userID)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("check participant: %w", err))
-	}
-	if !ok {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
-	}
-	views, err := h.repo.GetConversationWorkflowViews(ctx, convID, userID)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get workflow views: %w", err))
-	}
-	return connect.NewResponse(&chatv1.GetConversationWorkflowViewsResponse{
-		Views: views,
-	}), nil
-}
-
 func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.Request[chatv1.GetOrCreateConversationRequest]) (*connect.Response[chatv1.GetOrCreateConversationResponse], error) {
 	userID, err := userIDFromContext(ctx)
 	if err != nil {
@@ -534,7 +397,7 @@ func (h *ChatHandler) GetOrCreateConversation(ctx context.Context, req *connect.
 	if blocked {
 		return nil, conversationBlockedError()
 	}
-	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID, req.Msg.GetGigId())
+	conv, created, err := h.repo.GetOrCreateConversation(ctx, userID, otherUserID)
 	if err != nil {
 		return nil, err
 	}
@@ -640,10 +503,6 @@ func (h *ChatHandler) SendMessage(ctx context.Context, req *connect.Request[chat
 		if contentShareID != "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("content_share_id is only valid for CONTENT_SHARE messages"))
 		}
-	}
-
-	if msgType == chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("workflow message types are server-managed"))
 	}
 
 	participants, pErr := h.repo.GetConversationParticipants(ctx, req.Msg.GetConversationId())
@@ -864,265 +723,6 @@ func (h *ChatHandler) GetMessages(ctx context.Context, req *connect.Request[chat
 	cookie := fmt.Sprintf("vihi_media_token=%s; Path=/; Max-Age=21600; Secure; SameSite=None", token)
 	resp.Header().Set("Set-Cookie", cookie)
 	return resp, nil
-}
-
-func (h *ChatHandler) applyWorkflowViewForViewer(
-	ctx context.Context,
-	tx pgx.Tx,
-	view *chatv1.ConversationWorkflowView,
-	participants []string,
-) (*chatv1.ConversationWorkflowView, bool, error) {
-	if view == nil {
-		return nil, false, nil
-	}
-	viewerID := strings.TrimSpace(view.GetViewerId())
-	if viewerID == "" {
-		return nil, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id is required"))
-	}
-	validViewer := false
-	for _, participantID := range participants {
-		if participantID == viewerID {
-			validViewer = true
-			break
-		}
-	}
-	if !validViewer {
-		return nil, false, connect.NewError(connect.CodeInvalidArgument, errors.New("view.viewer_id must be a conversation participant"))
-	}
-
-	storedView, viewApplied, err := h.repo.UpsertConversationWorkflowViewTx(ctx, tx, view)
-	if err != nil {
-		if errors.Is(err, repository.ErrWorkflowViewConflict) {
-			return nil, false, connect.NewError(connect.CodeAborted, err)
-		}
-		return nil, false, connect.NewError(connect.CodeInternal, err)
-	}
-	return storedView, viewApplied, nil
-}
-
-func (h *ChatHandler) ApplyWorkflowEvent(
-	ctx context.Context,
-	req *connect.Request[chatv1.ApplyWorkflowEventRequest],
-) (*connect.Response[chatv1.ApplyWorkflowEventResponse], error) {
-	userID, err := userIDFromContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	sourceEventID := strings.TrimSpace(req.Msg.GetEventId())
-	if sourceEventID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("event_id is required"))
-	}
-	clientView := req.Msg.GetClientView()
-	proView := req.Msg.GetProView()
-	if clientView == nil && proView == nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("at least one workflow view is required"))
-	}
-	if clientView == nil || proView == nil {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			errors.New("both client_view and pro_view are required"),
-		)
-	}
-
-	baseView := clientView
-	convID := strings.TrimSpace(baseView.GetConversationId())
-	if convID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("conversation_id is required"))
-	}
-	ok, err := h.repo.IsParticipant(ctx, convID, userID)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("check participant: %w", err))
-	}
-	if !ok {
-		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("not a participant of this conversation"))
-	}
-	participants, err := h.repo.GetConversationParticipants(ctx, convID)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("get participants: %w", err))
-	}
-
-	if clientView != nil {
-		if clientView.SourceEventId == "" {
-			clientView.SourceEventId = sourceEventID
-		}
-	}
-	if proView != nil {
-		if proView.SourceEventId == "" {
-			proView.SourceEventId = sourceEventID
-		}
-	}
-
-	resp := &chatv1.ApplyWorkflowEventResponse{}
-	appliedViews := make([]*chatv1.ConversationWorkflowView, 0, 2)
-	tx, err := h.repo.BeginTx(ctx)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("begin workflow apply tx: %w", err))
-	}
-	defer tx.Rollback(ctx)
-	if clientView != nil {
-		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, clientView, participants)
-		if err != nil {
-			return nil, err
-		}
-		resp.Views = append(resp.Views, storedView)
-		resp.ClientViewApplied = viewApplied
-		if viewApplied && storedView != nil {
-			appliedViews = append(appliedViews, storedView)
-		} else if storedView != nil {
-			log.Debug().
-				Str("event_id", sourceEventID).
-				Str("workflow_instance_id", storedView.GetWorkflowInstanceId()).
-				Str("viewer_id", storedView.GetViewerId()).
-				Int64("workflow_version", storedView.GetWorkflowVersion()).
-				Msg("skipped workflow view realtime publish because stored view is already current")
-		}
-	}
-	if proView != nil {
-		storedView, viewApplied, err := h.applyWorkflowViewForViewer(ctx, tx, proView, participants)
-		if err != nil {
-			return nil, err
-		}
-		resp.Views = append(resp.Views, storedView)
-		resp.ProViewApplied = viewApplied
-		if viewApplied && storedView != nil {
-			appliedViews = append(appliedViews, storedView)
-		} else if storedView != nil {
-			log.Debug().
-				Str("event_id", sourceEventID).
-				Str("workflow_instance_id", storedView.GetWorkflowInstanceId()).
-				Str("viewer_id", storedView.GetViewerId()).
-				Int64("workflow_version", storedView.GetWorkflowVersion()).
-				Msg("skipped workflow view realtime publish because stored view is already current")
-		}
-	}
-
-	var milestoneRecipients []string
-	if milestone := req.Msg.GetMilestone(); milestone != nil && milestone.GetWorkflowCardSnapshot() != nil {
-		now := time.Now().UnixMilli()
-		milestoneMsg := &chatv1.Message{
-			Id:                   uuid.New().String(),
-			ConversationId:       convID,
-			SenderId:             userID,
-			MessageType:          chatv1.MessageType_MESSAGE_TYPE_WORKFLOW_EVENT,
-			GigId:                strings.TrimSpace(baseView.GetGigId()),
-			WorkflowInstanceId:   strings.TrimSpace(baseView.GetWorkflowInstanceId()),
-			WorkflowEventId:      sourceEventID,
-			WorkflowVersion:      milestone.GetWorkflowCardSnapshot().GetVersion(),
-			WorkflowCardSnapshot: milestone.GetWorkflowCardSnapshot(),
-			WorkflowEventType:    strings.TrimSpace(milestone.GetWorkflowEventType()),
-			CreatedAt:            now,
-			UpdatedAt:            now,
-		}
-		mVisibleTo := strings.TrimSpace(milestone.GetVisibleToUserId())
-		if mVisibleTo != "" {
-			milestoneMsg.VisibleToUserId = &mVisibleTo
-		}
-		storedMilestone, milestoneApplied, err := h.repo.InsertWorkflowEventMessageTx(ctx, tx, milestoneMsg)
-		if err != nil {
-			if errors.Is(err, repository.ErrWorkflowViewConflict) {
-				return nil, connect.NewError(connect.CodeAborted, err)
-			}
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-		resp.MilestoneMessage = storedMilestone
-		resp.MilestoneMessageApplied = milestoneApplied
-		if milestoneApplied && storedMilestone != nil {
-			if visibleTo := strings.TrimSpace(storedMilestone.GetVisibleToUserId()); visibleTo != "" {
-				milestoneRecipients = []string{visibleTo}
-			} else {
-				milestoneRecipients = participants
-			}
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("commit workflow apply tx: %w", err))
-	}
-
-	senderDisplayName := ""
-	senderUsername := ""
-	senderAvatarURL := ""
-	senderMetaLoaded := false
-	loadSenderMeta := func() {
-		if senderMetaLoaded || h.repo == nil {
-			return
-		}
-		senderMetaLoaded = true
-		if senderMap, lookupErr := h.repo.GetUserByID(ctx, userID); lookupErr == nil && senderMap != nil {
-			if value, ok := (*senderMap)["display_name"].(string); ok {
-				senderDisplayName = strings.TrimSpace(value)
-			}
-			if value, ok := (*senderMap)["username"].(string); ok {
-				senderUsername = strings.TrimSpace(value)
-			}
-			if value, ok := (*senderMap)["avatar_url"].(string); ok {
-				senderAvatarURL = strings.TrimSpace(value)
-			}
-		}
-		if senderDisplayName == "" {
-			senderDisplayName = senderUsername
-		}
-	}
-
-	for _, view := range appliedViews {
-		if view == nil {
-			continue
-		}
-		recipients := h.filterAllowedRecipients(ctx, userID, []string{view.GetViewerId()})
-		if len(recipients) == 0 {
-			continue
-		}
-		h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
-			Event: &chatv1.ChatEvent_WorkflowViewUpdated{
-				WorkflowViewUpdated: &chatv1.WorkflowViewUpdated{View: view},
-			},
-		})
-		recipientID := strings.TrimSpace(view.GetViewerId())
-		if h.chatPublisher == nil || recipientID == "" || recipientID == userID {
-			continue
-		}
-		online, presenceErr := h.repo.IsUserGloballyOnline(ctx, recipientID)
-		shouldPublish := false
-		if presenceErr != nil {
-			log.Warn().Err(presenceErr).Str("recipient_id", recipientID).Msg("Global presence check failed for workflow push; publishing (fail open)")
-			shouldPublish = true
-		} else if !online {
-			log.Info().Str("recipient_id", recipientID).Msg("Recipient globally offline; publishing workflow chat event to NATS for FCM")
-			shouldPublish = true
-		} else {
-			log.Info().Str("recipient_id", recipientID).Msg("Recipient globally online; skipping workflow NATS publish for FCM")
-		}
-		if !shouldPublish {
-			continue
-		}
-		loadSenderMeta()
-		evt, ok := workflowSmartChatEventForRecipient(
-			sourceEventID,
-			userID,
-			recipientID,
-			senderDisplayName,
-			senderUsername,
-			senderAvatarURL,
-			view,
-		)
-		if !ok {
-			continue
-		}
-		if pubErr := h.chatPublisher.PublishChatMessage(ctx, evt); pubErr != nil {
-			log.Warn().Err(pubErr).Str("recipient_id", recipientID).Msg("Failed to publish workflow chat event to NATS (FCM may not be sent)")
-		}
-	}
-	if resp.MilestoneMessageApplied && resp.MilestoneMessage != nil {
-		recipients := h.filterAllowedRecipients(ctx, userID, milestoneRecipients)
-		if len(recipients) > 0 {
-			h.bridge.PublishToUsers(ctx, recipients, &chatv1.ChatEvent{
-				Event: &chatv1.ChatEvent_MessageSent{
-					MessageSent: &chatv1.MessageSent{Message: resp.MilestoneMessage},
-				},
-			})
-		}
-	}
-
-	return connect.NewResponse(resp), nil
 }
 
 func (h *ChatHandler) ListConversationSharedContents(ctx context.Context, req *connect.Request[chatv1.ListConversationSharedContentsRequest]) (*connect.Response[chatv1.ListConversationSharedContentsResponse], error) {
@@ -1525,9 +1125,6 @@ sendPresenceSnapshot:
 					},
 				})
 			}
-		case *chatv1.ChatEvent_WorkflowViewUpdated:
-			// Server-originated only; client does not push workflow view frames.
-			_ = e
 		default:
 			// Other events
 		}

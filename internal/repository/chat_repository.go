@@ -164,7 +164,7 @@ func (r *ChatRepository) GetConversations(
 	unreadOnly bool,
 	scope chatv1.ConversationListScope,
 ) ([]*chatv1.Conversation, bool, error) {
-	_ = scope // ConversationListScope no longer filters (gig scope retired).
+	_ = scope // ConversationListScope no longer filters (conversation scope filtering retired).
 	query := `
         SELECT c.id, c.type, c.created_at, c.updated_at,
                COALESCE(cp_data.participants, '[]'::json) AS participants,

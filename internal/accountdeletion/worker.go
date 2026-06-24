@@ -89,7 +89,12 @@ func (w *Worker) run(ctx context.Context, js nats.JetStreamContext) {
 		msgs, err := w.sub.Fetch(1, nats.Context(fetchCtx))
 		cancel()
 		if err != nil {
-			if errors.Is(err, nats.ErrTimeout) || strings.Contains(err.Error(), "timeout") {
+			// Empty-queue pull: NATS returns ErrTimeout, and the per-fetch
+			// context deadline surfaces as context.DeadlineExceeded — both are
+			// benign "no work right now" signals, not failures.
+			if errors.Is(err, nats.ErrTimeout) ||
+				errors.Is(err, context.DeadlineExceeded) ||
+				strings.Contains(err.Error(), "timeout") {
 				continue
 			}
 			log.Error().Err(err).Msg("account deletion fetch failed")

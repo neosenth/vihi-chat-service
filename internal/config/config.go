@@ -83,7 +83,7 @@ type ServiceConfig struct {
 	ServiceName       string          // Name of this service
 	InternalEndpoints map[string]bool // Service-to-service only RPCs
 	MediaAuthSecret   string          // Secret for signing media tokens (ALWAYS TOKEN)
-	MediaCDNDomain    string          // Domain for media CDN (e.g. media.vihi.neosenth.com)
+	MediaCDNDomain    string          // Domain for media CDN (e.g. media.vihi.now)
 }
 
 // UserServiceConfig holds user service client configuration

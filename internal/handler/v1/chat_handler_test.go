@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
-	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
+	"github.com/neosenth/vihi-chat-service/internal/config"
+	"github.com/neosenth/vihi-chat-service/internal/middleware"
+	"github.com/neosenth/vihi-chat-service/internal/service"
+	"github.com/neosenth/vihi-chat-service/internal/streaming"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
+	chatv1connect "github.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 )

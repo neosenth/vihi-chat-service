@@ -12,9 +12,9 @@ import (
 
 	"connectrpc.com/connect"
 
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
-	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
-	commonv1 "git.xsenth.com/neosenth/vihi-gen-go/common/v1"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
+	chatv1connect "github.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
+	commonv1 "github.com/neosenth/vihi-gen-go/common/v1"
 )
 
 const (

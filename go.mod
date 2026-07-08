@@ -1,11 +1,10 @@
-module git.xsenth.com/neosenth/vihi-chat-service
+module github.com/neosenth/vihi-chat-service
 
 go 1.25.1
 
 require (
 	connectrpc.com/connect v1.20.0
 	connectrpc.com/grpcreflect v1.3.0
-	git.xsenth.com/neosenth/vihi-gen-go v0.0.195
 	github.com/alicebob/miniredis/v2 v2.37.0
 	github.com/aws/aws-sdk-go-v2 v1.41.1
 	github.com/aws/aws-sdk-go-v2/config v1.32.7
@@ -16,6 +15,7 @@ require (
 	github.com/jackc/pgx/v5 v5.5.5
 	github.com/joho/godotenv v1.5.1
 	github.com/nats-io/nats.go v1.49.0
+	github.com/neosenth/vihi-gen-go v0.0.214
 	github.com/redis/go-redis/v9 v9.5.1
 	github.com/rs/zerolog v1.32.0
 	golang.org/x/net v0.47.0

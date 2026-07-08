@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"time"
 
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/proto"

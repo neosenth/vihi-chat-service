@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
+	"github.com/neosenth/vihi-chat-service/internal/repository"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog/log"

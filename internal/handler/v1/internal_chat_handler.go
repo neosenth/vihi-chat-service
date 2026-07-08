@@ -8,9 +8,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
-	"git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
+	"github.com/neosenth/vihi-chat-service/internal/middleware"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
+	"github.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 )
 
 // Procedure paths for internal RPCs (used by config.InternalEndpoints and auth).

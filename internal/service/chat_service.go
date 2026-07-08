@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
-	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
+	"github.com/neosenth/vihi-chat-service/internal/config"
+	"github.com/neosenth/vihi-chat-service/internal/repository"
+	"github.com/neosenth/vihi-chat-service/pkg/s3"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
 	"github.com/redis/go-redis/v9"
 )
 

@@ -19,18 +19,18 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/accountdeletion"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/client"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
-	handler "git.xsenth.com/neosenth/vihi-chat-service/internal/handler/v1"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/middleware"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/repository"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/service"
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/streaming"
-	natspkg "git.xsenth.com/neosenth/vihi-chat-service/pkg/nats"
-	"git.xsenth.com/neosenth/vihi-chat-service/pkg/s3"
+	"github.com/neosenth/vihi-chat-service/internal/accountdeletion"
+	"github.com/neosenth/vihi-chat-service/internal/client"
+	"github.com/neosenth/vihi-chat-service/internal/config"
+	handler "github.com/neosenth/vihi-chat-service/internal/handler/v1"
+	"github.com/neosenth/vihi-chat-service/internal/middleware"
+	"github.com/neosenth/vihi-chat-service/internal/repository"
+	"github.com/neosenth/vihi-chat-service/internal/service"
+	"github.com/neosenth/vihi-chat-service/internal/streaming"
+	natspkg "github.com/neosenth/vihi-chat-service/pkg/nats"
+	"github.com/neosenth/vihi-chat-service/pkg/s3"
 
-	chatv1connect "git.xsenth.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
+	chatv1connect "github.com/neosenth/vihi-gen-go/chat/v1/chatv1connect"
 )
 
 func main() {

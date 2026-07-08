@@ -7,7 +7,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
 
-	"git.xsenth.com/neosenth/vihi-chat-service/internal/config"
+	"github.com/neosenth/vihi-chat-service/internal/config"
 )
 
 // UserIDContextKey is the context key for user ID

@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	chatv1 "git.xsenth.com/neosenth/vihi-gen-go/chat/v1"
+	chatv1 "github.com/neosenth/vihi-gen-go/chat/v1"
 )
 
 func (r *ChatRepository) MarkMessageDelivered(ctx context.Context, conversationID, messageID, userID string) (*chatv1.MessageDelivered, bool, error) {

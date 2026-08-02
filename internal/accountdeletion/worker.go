@@ -42,10 +42,14 @@ func NewWorker(repo *repository.ChatRepository, servers []string, token, subject
 }
 
 func (w *Worker) Start(ctx context.Context) error {
-	if w == nil || w.repo == nil || len(w.servers) == 0 || strings.TrimSpace(w.token) == "" || strings.TrimSpace(w.subject) == "" {
+	if w == nil || w.repo == nil || len(w.servers) == 0 || strings.TrimSpace(w.subject) == "" {
 		return nil
 	}
-	nc, err := nats.Connect(strings.Join(w.servers, ","), nats.Token(w.token), nats.Name("vihi-chat-service-account-deletion"))
+	natsOpts := []nats.Option{nats.Name("vihi-chat-service-account-deletion")}
+	if token := strings.TrimSpace(w.token); token != "" {
+		natsOpts = append(natsOpts, nats.Token(token))
+	}
+	nc, err := nats.Connect(strings.Join(w.servers, ","), natsOpts...)
 	if err != nil {
 		return fmt.Errorf("connect nats: %w", err)
 	}

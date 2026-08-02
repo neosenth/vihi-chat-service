@@ -67,10 +67,11 @@ func NewPublisher(servers []string, authToken, subject string) (*Publisher, erro
 	if natsServers == "" {
 		return nil, fmt.Errorf("NATS server URL is empty")
 	}
-	if strings.TrimSpace(authToken) == "" {
-		return nil, fmt.Errorf("NATS auth token is empty")
+	natsOpts := []nats.Option{nats.Name("vihi-chat-service-publisher")}
+	if token := strings.TrimSpace(authToken); token != "" {
+		natsOpts = append(natsOpts, nats.Token(token))
 	}
-	nc, err := nats.Connect(natsServers, nats.Token(authToken), nats.Name("vihi-chat-service-publisher"))
+	nc, err := nats.Connect(natsServers, natsOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect NATS: %w", err)
 	}
